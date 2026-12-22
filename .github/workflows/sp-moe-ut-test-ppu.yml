@@ -4,10 +4,9 @@ on:
   workflow_call:
     inputs:
       matrix:
-        description: 'JSON array of PPU runner board types (SP MoE targets PPU 1.5 / ZW-M890P)'
+        description: 'JSON array of PPU board types (defaults to SP_MOE_PPU_MATRIX)'
         required: false
         type: string
-        default: '["ZW-M890P"]'
       suite:
         description: 'Test suite to run: checkin (fast PR coverage) or full (all categories + 200-step readiness)'
         required: false
@@ -54,10 +53,9 @@ on:
   workflow_dispatch:
     inputs:
       matrix:
-        description: 'JSON array of PPU runner board types (SP MoE targets PPU 1.5 / ZW-M890P)'
+        description: 'JSON array of PPU board types (defaults to SP_MOE_PPU_MATRIX)'
         required: false
         type: string
-        default: '["ZW-M890P"]'
       suite:
         description: 'Test suite to run: checkin or full'
         required: false
@@ -192,7 +190,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJson(inputs.matrix || '["ZW-M890P"]') }}
+        runner: ${{ fromJSON(inputs.matrix || vars.SP_MOE_PPU_MATRIX) }}
     steps:
       - uses: actions/checkout@v4
         with:

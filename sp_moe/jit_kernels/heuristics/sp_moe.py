@@ -5,7 +5,7 @@ import os
 from ...layout.sp_moe import align
 
 
-TILE_HEIGHTS = (16, 32, 48, 64, 96, 128, 192)
+TILE_HEIGHTS = (16, 32, 48, 64, 80, 96, 128, 192)
 
 
 def compact_decode(layout, intermediate):
@@ -30,6 +30,9 @@ def get_ring_tokens(layout, intermediate, routed_blocks):
     widths = (128 if m == 16 else 256 for m in TILE_HEIGHTS)
     rows = 0
     for m, width, workers in zip(TILE_HEIGHTS, widths, routed_blocks, strict=True):
+        # The fixed ABI reserves the M80 slot even for non-compact routing.
+        if m == 80 and not compact_decode(layout, intermediate):
+            continue
         if workers <= 0:
             raise RuntimeError('invalid routed grid size')
         # Size the narrow N128 grid for its largest receive slot.

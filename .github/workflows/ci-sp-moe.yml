@@ -35,7 +35,7 @@ jobs:
     uses: t-head/.github/.github/workflows/human-review.yml@main
     secrets: inherit
 
-  # Stage 4: PPU build and functional tests on ZW-M890P (EP8)
+  # Stage 4: PPU build and functional tests (EP8)
   sp-moe-ut-tests-ppu:
     name: SP-MoE UT Tests PPU
     needs: human-review

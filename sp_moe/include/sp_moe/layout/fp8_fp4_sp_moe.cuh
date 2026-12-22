@@ -18,7 +18,7 @@ struct FP8BlockBudget {
 
 struct FP8GridConfig {
     int dispatch_units, compute_units;
-    FP8BlockBudget tiles[7];
+    FP8BlockBudget tiles[8];
 };
 
 struct FP8Options {

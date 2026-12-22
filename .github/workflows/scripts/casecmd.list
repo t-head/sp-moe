@@ -1,15 +1,13 @@
-# SP-MoE PR check-in functional test commands (EP8 on ZW-M890P)
+# SP-MoE PR check-in functional test commands (EP8)
 # Each non-empty, non-comment line is executed as a shell command.
 
-# W4A8 routed & routed+SE default accuracy sweep
-bash scripts/run.sh test --case-category default
-bash scripts/run_se.sh test --case-category default
+# Include the W4A8 M80 grid and both directions of rank imbalance.
+bash scripts/run.sh test
+bash scripts/run_se.sh test
 
-# W4A4 routed & routed+SE default and asymmetric accuracy sweeps
-bash scripts/run_fp4.sh test --case-category default
-bash scripts/run_fp4_se.sh test --case-category default
-bash scripts/run_fp4.sh test --case-category asymmetric
-bash scripts/run_fp4_se.sh test --case-category asymmetric
+# W4A4 includes shared tile transitions with 14 experts per rank in the SE suite.
+bash scripts/run_fp4.sh test
+bash scripts/run_fp4_se.sh test
 
 # Fixed-address A/B readiness checks (graph & eager)
 bash scripts/run.sh readiness --num-tokens 192 --steps 20

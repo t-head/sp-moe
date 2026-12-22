@@ -25,12 +25,12 @@ def _ceil_div(n, d):
 
 def get_ring_tokens(layout, intermediate, routed_blocks):
     wide = layout.hidden % 512 == 0 and 2 * intermediate % 512 == 0
-    widths = (128 if m == 16 else 512 if m == 32 and wide else 256 for m in TILE_HEIGHTS)
+    widths = (128 if m in (16, 192) else 512 if m == 32 and wide else 256 for m in TILE_HEIGHTS)
     rows = 0
     for m, width, workers in zip(TILE_HEIGHTS, widths, routed_blocks, strict=True):
         if workers <= 0:
             raise RuntimeError('invalid routed grid size')
-        # Size the narrow N128 grid for its largest receive slot.
+        # Size the M16 grid for its largest receive slot.
         if m == 16:
             m = 64
         n1, n2 = 2 * intermediate // width, layout.hidden // width

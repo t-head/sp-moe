@@ -23,31 +23,33 @@ def validate_world(parser, world):
         parser.error('W4A8 tests require EP8 or EP16')
 
 
-def tile_boundaries(geometry, ranks, capacity):
+def tile_boundaries(geometry, ranks):
     # One local token keeps rank 0 on the narrow grid. With all routes
     # targeting its first six experts, each receives exactly 47, 48 or 49 rows.
-    if ranks == 16 and (capacity is None or capacity >= 48):
-        yield True, [(1, rows - 1) + (0,) * (ranks - 2) for rows in (47, 48, 49)], None
+    if ranks == 16:
+        yield True, [(1, rows - 1) + (0,) * (ranks - 2) for rows in (47, 48, 49)], {}
 
-    # DSV4.1-Flash selects M96 above 64 rows per expert and M192 above 128.
-    # Exercise both ends of M96 and the M128/M192 transition.
+    # Check both sides of the M80 and M96 ranges and the M128/M192 transition.
     _, _, experts, topk = geometry
 
     def tokens(rows):
         return rows * (experts // ranks) // topk
 
     def uniform(points):
-        return [(t,) * ranks for t in points if capacity is None or t <= capacity]
+        return [(t,) * ranks for t in points]
 
-    counts = uniform(tokens(rows) + delta for rows in (64, 80, 128) for delta in (0, 1))
-    if counts:
-        yield False, counts, None
+    yield False, uniform(tokens(rows) + delta for rows in (55, 64, 80, 128) for delta in (0, 1)), {}
 
-    # Force both weight formats independently on the first M96 and M192 grids.
-    formats = uniform(tokens(rows) + 1 for rows in (64, 128))
-    if formats:
-        for spans in SCALE_SPANS:
-            yield False, formats, spans
+    # Vary the live expert rows independently of the outgoing token count.
+    # Cover short projections and both sides of the two-slot split on M64 and M80.
+    if ranks == 16:
+        points = uniform((tokens(48), tokens(55) + 1))
+        yield False, points, {'expert_rows': ((16, 17, 48, 49, 64, 65), (80, 81, 96, 97, 128, 129))}
+
+    # Force both weight formats independently on the first M80, M96 and M192 grids.
+    formats = uniform(tokens(rows) + 1 for rows in (55, 64, 128))
+    for spans in SCALE_SPANS:
+        yield False, formats, {'scale_spans': spans}
 
 
 def check_scale_bounds():
