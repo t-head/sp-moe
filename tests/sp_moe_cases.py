@@ -1,0 +1,180 @@
+"""W4A8 DSV4.1-Flash cases, grouped reference and MegaMoE baseline."""
+
+import torch
+import triton
+import triton.language as tl
+from triton.language import core
+
+from sp_moe import (
+    fp8_fp4_sp_moe as decode,
+    get_symm_buffer_for_sp_moe as allocate,
+    transform_weights_for_sp_moe as transform,
+)
+
+from .common import SCALE_SPANS, GroupedReference
+
+PRECISION = 'w4a8'
+RUNNER = 'run.sh'
+MEGA_OPTIONS = {'mma_type': 'fp8xfp4'}
+
+
+def validate_world(parser, world):
+    if world not in (8, 16):
+        parser.error('W4A8 tests require EP8 or EP16')
+
+
+def tile_boundaries(geometry, ranks, capacity):
+    # One local token keeps rank 0 on the narrow grid. With all routes
+    # targeting its first six experts, each receives exactly 47, 48 or 49 rows.
+    if ranks == 16 and (capacity is None or capacity >= 48):
+        yield True, [(1, rows - 1) + (0,) * (ranks - 2) for rows in (47, 48, 49)], None
+
+    # DSV4.1-Flash selects M96 above 64 rows per expert and M192 above 128.
+    # Exercise both ends of M96 and the M128/M192 transition.
+    _, _, experts, topk = geometry
+
+    def tokens(rows):
+        return rows * (experts // ranks) // topk
+
+    def uniform(points):
+        return [(t,) * ranks for t in points if capacity is None or t <= capacity]
+
+    counts = uniform(tokens(rows) + delta for rows in (64, 80, 128) for delta in (0, 1))
+    if counts:
+        yield False, counts, None
+
+    # Force both weight formats independently on the first M96 and M192 grids.
+    formats = uniform(tokens(rows) + 1 for rows in (64, 128))
+    if formats:
+        for spans in SCALE_SPANS:
+            yield False, formats, spans
+
+
+def check_scale_bounds():
+    """Exercise each projection independently without launching a decode."""
+    hidden, inter = 1024, 128
+    weights = [(torch.zeros((1, n, k // 2), dtype=torch.uint8),
+                torch.full((1, n, k // 32), 122, dtype=torch.uint8))
+               for n, k in ((2 * inter, hidden), (hidden, inter))]
+    for layer, (_, scale) in enumerate(weights):
+        for low, high, inverse in ((1, 27, 2. ** -113), (228, 254, 2. ** 114)):
+            scale.fill_(low)
+            scale[0, 0, 0] = high
+            if transform(*weights)[layer][1] != inverse:
+                raise AssertionError(f'W{layer + 1} incorrect inverse scale for [{low}, {high}]')
+        for low, high in ((0, 3), (229, 255), (117, 144)):
+            scale.fill_(low)
+            scale[0, 0, 0] = high
+            try:
+                transform(*weights)
+            except ValueError as error:
+                if 'E8M0' not in str(error):
+                    raise
+            else:
+                raise AssertionError(f'W{layer + 1} accepted E8M0 range [{low}, {high}]')
+        scale.fill_(122)
+
+
+def scale_layout_matches(pair, span):
+    # Compact weights include the origins in a flat payload per expert.
+    return pair[0].ndim == (2 if span <= 3 else 3)
+
+
+def _encode(values, scale):
+    return (values * scale.reciprocal()).clamp(-448., 448.).to(torch.float8_e4m3fn), scale
+
+
+def quantize(x):
+    values = x.float()
+    amax = values.abs().amax(dim=-1, keepdim=True).clamp_min(1.e-10)
+    # MegaMoE pre_dispatch uses FP32 division. A scalar divisor gets
+    # folded into a reciprocal multiply by this torch backend.
+    return _encode(values, amax / torch.full_like(amax, 448.))
+
+
+@triton.jit
+def _w1_fp32(X, W, Out, M, N: tl.constexpr, K: tl.constexpr):
+    # The FP8 MMA accumulates differently from a BF16 dot of the same values.
+    expert = tl.program_id(2)
+    rows = expert * M + tl.program_id(1) * 16 + tl.arange(0, 16)
+    cols = tl.program_id(0) * 64 + tl.arange(0, 64)
+    acc = tl.full((16, 64), 0., tl.float32)
+    for block in range(K // 32):
+        k = block * 32 + tl.arange(0, 32)
+        x = tl.load(X + rows[:, None] * K + k[None, :])
+        w = tl.load(W + (expert * N + cols[:, None]) * K + k[None, :])
+        acc = tl.dot(x, tl.trans(w), acc)
+    tl.store(Out + rows[:, None] * N + cols[None, :], acc)
+
+
+@core.extern
+def _rcp(x, _semantic=None):
+    return core.extern_elementwise(
+        "", "", [x], {(tl.float32,): ("llvm.ppu.rcp.f32", tl.float32)},
+        is_pure=True, _semantic=_semantic)
+
+
+@triton.jit
+def _quantize(X, Out, SF, N: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    x = tl.load(X + row * N + col, col < N, other=0.).to(tl.bfloat16).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), 0), 1.e-10)
+    scale = amax * _rcp(tl.full((), 448., tl.float32))
+    tl.store(SF + row, scale)
+    tl.store(Out + row * N + col, (x * _rcp(scale)).to(tl.float8e4nv), col < N)
+
+
+def _decode_mxfp4(packed, scales):
+    # Preserve both E2M1 signs of zero and apply each K32 power of two exactly.
+    lut = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.], dtype=torch.bfloat16, device=packed.device)
+    lut = torch.cat((lut, -lut))
+    codes = torch.stack((packed & 15, packed >> 4), -1).flatten(-2)
+    values = lut[codes.int()].unflatten(-1, (-1, 32))
+    return (values * (scales.short() << 7).view(torch.bfloat16).unsqueeze(-1)).flatten(-2)
+
+
+class ReferenceMoE(GroupedReference):
+    unit_scale = 1
+
+    def __init__(self, deep_gemm, w1, w1_sf, w2, w2_sf, rank, ranks):
+        # Rebase the original MXFP4 scales into the normal E5M2 range before W1.
+        low, high = torch.aminmax(w1_sf)
+        shift = max(114 - int(low), min(0, 140 - int(high)))
+        super().__init__(rank, ranks)
+        self.w1 = _decode_mxfp4(w1, (w1_sf.short() + shift).byte()).to(torch.float8_e5m2)
+        self.inverse = 2.0 ** -shift
+        self.gemm = deep_gemm.m_grouped_gemm_fp8_fp4_bf16_nt_masked
+        mode = deep_gemm.PreprocessMode.W4A8_MXFP4_MMA
+        self.w2 = deep_gemm.preprocess_weights_and_scales(mode, False, w2, w2_sf)
+
+    def _project(self, x, sf, weight, out, counts, m):
+        self.gemm((x.view(torch.float8_e4m3fn), sf), weight[:2], out, counts, m, inv_scale=weight[2])
+
+    def _gate_up(self, x, sf):
+        experts, m, k = x.shape
+        n = self.w1.size(1)
+        out = torch.empty((experts, m, n), dtype=torch.float32, device=x.device)
+        _w1_fp32[(n // 64, m // 16, experts)](
+            x.view(torch.float8_e4m3fn), self.w1, out, m, n, k, num_warps=1)
+        return out.mul_(sf * self.inverse)
+
+    def quantize_mid(self, activation):
+        rows, n = activation.shape
+        out = torch.empty_like(activation, dtype=torch.float8_e4m3fn)
+        scale = activation.new_empty((rows, 1))
+        _quantize[(rows,)](activation, out, scale, n, triton.next_power_of_2(n))
+        return out, scale
+
+
+def activation_matches(mega, packed, scales):
+    return (torch.equal(mega.x[:len(packed)].view(torch.uint8), packed.view(torch.uint8)) and
+            torch.equal(mega.x_sf[:len(packed)], scales))
+
+
+def mega_transform(deep_gemm):
+    return deep_gemm.transform_weights_for_w4a8_mega_moe
+
+
+def mega_decode(deep_gemm):
+    return deep_gemm.fp8_fp4_mega_moe

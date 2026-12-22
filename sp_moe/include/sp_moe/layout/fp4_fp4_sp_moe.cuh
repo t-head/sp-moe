@@ -1,0 +1,199 @@
+#pragma once
+
+#include <sp_moe/common/types.cuh>
+#include <cstddef>
+#include <type_traits>
+
+namespace sp_moe {
+
+struct FP4BlockBudget {
+    int routed, shared, helper;
+};
+
+struct FP4GridConfig {
+    int dispatch_units, compute_units;
+    FP4BlockBudget tiles[7];
+};
+
+struct FP4Options {
+    uint32_t* retired;
+    int ring_rows;
+    bool show_occupancy;
+    int64_t routes_offset;
+    FP4GridConfig grids;
+    uint32_t* placement;
+    const uint32_t* w1_origins;
+    const uint32_t* w2_origins;
+    hggcStream_t shared_stream;
+    hggcEvent_t shared_done;
+};
+
+// Both the extension and hgcc compile this exact request layout.
+struct FP4Launch {
+    using ReturnRow = uint32_t;
+    struct Tile {
+        int expert;
+        int rows;
+    };
+
+    uint8_t* const* peers;
+    uint8_t* grouped_x;
+    uint8_t* grouped_sf;
+    ReturnRow* return_rows;
+    Tile* tiles;
+    uint8_t* mid;
+    uint8_t* mid_sf;
+    const uint4* w1;
+    const uint4* w2;
+    const uint8_t* shared_x;
+    const float* shared_x_sf;
+    const uint4* shared_w1;
+    const float* shared_w1_sf;
+    const uint4* shared_w2;
+    const float* shared_w2_sf;
+    bf16* shared_act;
+    uint8_t* shared_mid;
+    float* shared_mid_sf;
+    bf16* shared_out;
+    bf16* out;
+    int* stats;
+    const float* silu_table;
+    uint64_t* route_index;
+    uint32_t* route_counts;
+    uint32_t* finished_first;
+    uint32_t* tile_ready;
+    uint32_t* role_meta;
+    int64_t x_offset, sf_offset, id_offset, weight_offset, return_offset;
+    int rank, ranks, capacity, tokens;
+    FP4Options options;
+    float clamp;
+
+    static constexpr uint64_t abi();
+};
+
+static_assert(std::is_standard_layout_v<FP4Launch> && std::is_trivially_copyable_v<FP4Launch>);
+
+#define SP_MOE_FIELD(T, name) \
+    layout.add(offsetof(T, name)); \
+    layout.add_type<decltype(T::name)>()
+
+constexpr uint64_t FP4Launch::abi() {
+    LayoutHash layout;
+    layout.add(4);
+    layout.add_type<FP4Launch>();
+    SP_MOE_FIELD(FP4Launch, peers);
+    SP_MOE_FIELD(FP4Launch, grouped_x);
+    SP_MOE_FIELD(FP4Launch, grouped_sf);
+    SP_MOE_FIELD(FP4Launch, return_rows);
+    SP_MOE_FIELD(FP4Launch, tiles);
+    SP_MOE_FIELD(FP4Launch, mid);
+    SP_MOE_FIELD(FP4Launch, mid_sf);
+    SP_MOE_FIELD(FP4Launch, w1);
+    SP_MOE_FIELD(FP4Launch, w2);
+    SP_MOE_FIELD(FP4Launch, shared_x);
+    SP_MOE_FIELD(FP4Launch, shared_x_sf);
+    SP_MOE_FIELD(FP4Launch, shared_w1);
+    SP_MOE_FIELD(FP4Launch, shared_w1_sf);
+    SP_MOE_FIELD(FP4Launch, shared_w2);
+    SP_MOE_FIELD(FP4Launch, shared_w2_sf);
+    SP_MOE_FIELD(FP4Launch, shared_act);
+    SP_MOE_FIELD(FP4Launch, shared_mid);
+    SP_MOE_FIELD(FP4Launch, shared_mid_sf);
+    SP_MOE_FIELD(FP4Launch, shared_out);
+    SP_MOE_FIELD(FP4Launch, out);
+    SP_MOE_FIELD(FP4Launch, stats);
+    SP_MOE_FIELD(FP4Launch, silu_table);
+    SP_MOE_FIELD(FP4Launch, route_index);
+    SP_MOE_FIELD(FP4Launch, route_counts);
+    SP_MOE_FIELD(FP4Launch, finished_first);
+    SP_MOE_FIELD(FP4Launch, tile_ready);
+    SP_MOE_FIELD(FP4Launch, role_meta);
+    SP_MOE_FIELD(FP4Launch, x_offset);
+    SP_MOE_FIELD(FP4Launch, sf_offset);
+    SP_MOE_FIELD(FP4Launch, id_offset);
+    SP_MOE_FIELD(FP4Launch, weight_offset);
+    SP_MOE_FIELD(FP4Launch, return_offset);
+    SP_MOE_FIELD(FP4Launch, rank);
+    SP_MOE_FIELD(FP4Launch, ranks);
+    SP_MOE_FIELD(FP4Launch, capacity);
+    SP_MOE_FIELD(FP4Launch, tokens);
+    SP_MOE_FIELD(FP4Launch, options);
+    SP_MOE_FIELD(FP4Launch, clamp);
+
+    layout.add_type<ReturnRow>();
+    layout.add_type<Tile>();
+    SP_MOE_FIELD(Tile, expert);
+    SP_MOE_FIELD(Tile, rows);
+    layout.add_type<FP4Options>();
+    SP_MOE_FIELD(FP4Options, retired);
+    SP_MOE_FIELD(FP4Options, ring_rows);
+    SP_MOE_FIELD(FP4Options, show_occupancy);
+    SP_MOE_FIELD(FP4Options, routes_offset);
+    SP_MOE_FIELD(FP4Options, grids);
+    SP_MOE_FIELD(FP4Options, placement);
+    SP_MOE_FIELD(FP4Options, w1_origins);
+    SP_MOE_FIELD(FP4Options, w2_origins);
+    SP_MOE_FIELD(FP4Options, shared_stream);
+    SP_MOE_FIELD(FP4Options, shared_done);
+    layout.add_type<FP4GridConfig>();
+    SP_MOE_FIELD(FP4GridConfig, dispatch_units);
+    SP_MOE_FIELD(FP4GridConfig, compute_units);
+    SP_MOE_FIELD(FP4GridConfig, tiles);
+    layout.add_type<FP4BlockBudget>();
+    SP_MOE_FIELD(FP4BlockBudget, routed);
+    SP_MOE_FIELD(FP4BlockBudget, shared);
+    SP_MOE_FIELD(FP4BlockBudget, helper);
+    return layout.hash;
+}
+#undef SP_MOE_FIELD
+
+}  // namespace sp_moe
+
+// Only hgcc specializations have a model geometry and device addressing.
+#ifdef SP_MOE_HIDDEN
+#include <sp_moe/isa/memory.cuh>
+
+namespace sp_moe {
+
+using Launch = FP4Launch;
+using Tile = Launch::Tile;
+using ReturnRow = Launch::ReturnRow;
+
+constexpr int H = SP_MOE_HIDDEN, I = SP_MOE_INTERMEDIATE;
+#ifndef SP_MOE_MAX_RANKS
+#define SP_MOE_MAX_RANKS 8
+#endif
+constexpr int Experts = SP_MOE_EXPERTS, TopK = SP_MOE_TOPK, MaxRanks = SP_MOE_MAX_RANKS;
+// Pack (owner, route slot) in 32 bits for scalarized bulk return scatter.
+constexpr int ReturnPeerShift = 26;
+constexpr uint32_t ReturnSlotMask = (1u << ReturnPeerShift) - 1;
+static_assert(MaxRanks <= (1 << (32 - ReturnPeerShift)));
+constexpr int TileM = 16;
+
+__device__ __forceinline__ uint4* return_row(const Launch& p, int row) {
+    const uint32_t descriptor = isa::load_bypass(p.return_rows + row);
+    const int owner = descriptor >> ReturnPeerShift;
+    const int64_t slot = descriptor & ReturnSlotMask;
+    return reinterpret_cast<uint4*>(p.peers[owner] + p.return_offset) + slot * (H / 8);
+}
+
+constexpr bool CacheReturnPeers = MaxRanks <= 32;
+
+// Reserve four words per peer for the 16-byte ICN mapping probe. The
+// W4A4 routing lists occupy their own double-buffered peer region.
+struct Header {
+    uint32_t arrivals[2][MaxRanks];
+    uint32_t outputs_ready[MaxRanks];
+    uint32_t reserved[MaxRanks];
+};
+
+__device__ __forceinline__ Header& header(const Launch& p, int rank) {
+    return *reinterpret_cast<Header*>(p.peers[rank]);
+}
+
+__device__ __forceinline__ ReturnRow encode_return_row(int owner, int slot) {
+    return (uint32_t(owner) << ReturnPeerShift) | uint32_t(slot);
+}
+
+}  // namespace sp_moe
+#endif

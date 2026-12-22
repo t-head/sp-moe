@@ -1,0 +1,100 @@
+"""W4A4 DSV4.1-Flash cases, grouped reference and MegaMoE baseline."""
+
+import torch
+import triton
+import triton.language as tl
+
+from sp_moe import (
+    fp4_fp4_sp_moe as decode,
+    get_symm_buffer_for_fp4_sp_moe as allocate,
+    transform_weights_for_fp4_sp_moe as transform,
+)
+
+from .common import GroupedReference, _pack_fp4_rne
+
+PRECISION = 'w4a4'
+RUNNER = 'run_fp4.sh'
+MEGA_OPTIONS = {}
+
+
+def validate_world(parser, world):
+    if world < 1:
+        parser.error('SP MoE tests require torchrun')
+
+
+def scale_layout_matches(pair, span):
+    # Compact packets carry int32 origins. Full packets expose inline UE8M0 bytes.
+    return pair[1].dtype == (torch.int32 if span <= 3 else torch.uint8)
+
+
+def quantize(x):
+    """Match the K32 BF16 input conversion used by Sail MegaMoE pre_dispatch."""
+    groups = x.unflatten(-1, (-1, 32))
+    # Both the reciprocal of six and the product are rounded to BF16 before
+    # rounding up to the UE8M0 scale. The E2M1 conversion uses nearest-even.
+    sf = groups.abs().amax(-1) * x.new_tensor(1.0 / 6.0)
+    exponent = (sf.view(torch.int16).int() + 127) >> 7
+    inverse = ((254 - exponent) << 23).view(torch.float32)
+    values = groups.float() * inverse.unsqueeze(-1)
+    return _pack_fp4_rne(values, groups.view(torch.int16) < 0), exponent.to(torch.uint8)
+
+
+@triton.jit
+def _w1_fp32(X, XS, W, WS, Out, M, N: tl.constexpr, K: tl.constexpr):
+    # Match MXFP4 K64 accumulation before SwiGLU. BF16 dot products round differently.
+    expert = tl.program_id(2)
+    rows = expert * M + tl.program_id(1) * 16 + tl.arange(0, 16)
+    cols = tl.program_id(0) * 64 + tl.arange(0, 64)
+    acc = tl.full((16, 64), 0., tl.float32)
+    for block in range(K // 64):
+        k = block * 32 + tl.arange(0, 32)
+        s = block * 2 + tl.arange(0, 2)
+        x = tl.load(X + rows[:, None] * (K // 2) + k[None, :])
+        xs = tl.load(XS + rows[:, None] * (K // 32) + s[None, :])
+        w = tl.load(W + (expert * N + cols[:, None]) * (K // 2) + k[None, :])
+        ws = tl.load(WS + (expert * N + cols[:, None]) * (K // 32) + s[None, :])
+        acc = tl.dot_scaled(x, xs, 'e2m1', tl.trans(w), ws, 'e2m1', acc)
+    tl.store(Out + rows[:, None] * N + cols[None, :], acc)
+
+
+class ReferenceMoE(GroupedReference):
+    unit_scale = 127
+
+    def __init__(self, deep_gemm, w1, w1_sf, w2, w2_sf, rank, ranks):
+        super().__init__(rank, ranks)
+        self.w1 = w1, w1_sf
+        self.gemm = deep_gemm.m_grouped_gemm_fp4_fp4_bf16_nt_masked
+        self.w2 = w2, deep_gemm.preprocess_mxfp4_scales(w2_sf)
+
+    def _project(self, x, sf, weight, out, counts, m):
+        self.gemm((x, sf), weight, None, out, counts, m)
+
+    def _gate_up(self, x, sf):
+        experts, m, packed_k = x.shape
+        n = self.w1[0].size(1)
+        out = torch.empty((experts, m, n), dtype=torch.float32, device=x.device)
+        _w1_fp32[(n // 64, m // 16, experts)](x, sf, *self.w1, out, m, n, 2 * packed_k, num_warps=1)
+        return out
+
+    def quantize_mid(self, activation):
+        groups = activation.unflatten(-1, (-1, 32))
+        amax = groups.abs().amax(dim=-1).clamp_min(1.e-10)
+        mantissa, exponent = torch.frexp(amax)
+        # frexp returns a mantissa in [0.5, 1). The K32 scale covers amax / 6.
+        scale_exp = exponent - 3 + (mantissa > .75)
+        values = torch.ldexp(groups, -scale_exp.unsqueeze(-1))
+        return _pack_fp4_rne(values, values.signbit()), (scale_exp + 127).to(torch.uint8)
+
+
+def activation_matches(mega, packed, scales):
+    # Local source scales occupy two UE8M0 bytes per word.
+    return (torch.equal(mega.x[:len(packed)], packed) and
+            torch.equal(mega.x_sf[0, 0, :len(packed)].view(torch.uint8), scales))
+
+
+def mega_transform(deep_gemm):
+    return deep_gemm.transform_weights_for_mega_moe
+
+
+def mega_decode(deep_gemm):
+    return deep_gemm.fp4_fp4_mega_moe
