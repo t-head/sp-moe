@@ -1,0 +1,17 @@
+# SP-MoE full functional test commands (EP8 on ZW-M890P)
+# Covers default, boundary, and asymmetric sweeps plus 200-step readiness.
+
+# W4A8 routed & routed+SE full accuracy suites
+bash scripts/run.sh test
+bash scripts/run_se.sh test
+
+# W4A4 routed & routed+SE full accuracy suites
+bash scripts/run_fp4.sh test
+bash scripts/run_fp4_se.sh test
+
+# Full fixed-address A/B readiness checks (graph & eager)
+bash scripts/run.sh readiness --num-tokens 192 --steps 200
+bash scripts/run_se.sh readiness --num-tokens 192 --steps 200
+bash scripts/run_fp4.sh readiness --num-tokens 192 --steps 200
+bash scripts/run_fp4_se.sh readiness --num-tokens 192 --steps 200
+bash scripts/run_fp4_se.sh readiness --num-tokens 192 --mode eager --steps 200
