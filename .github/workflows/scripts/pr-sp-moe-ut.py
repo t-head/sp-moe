@@ -2,8 +2,10 @@
 """Run SP-MoE functional test commands from a caselist and emit JUnit XML."""
 
 import argparse
+import codecs
 import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -97,9 +99,10 @@ def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEO
     print(f"Command: {effective_command}", flush=True)
     print("-" * 50, flush=True)
 
-    start_time = time.time()
+    start_time = time.monotonic()
     stdout_output = []
     process = None
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     try:
         process = subprocess.Popen(
@@ -107,22 +110,59 @@ def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEO
             shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            bufsize=1,
             preexec_fn=os.setsid,
         )
         assert process.stdout is not None
         deadline = start_time + timeout_seconds
-        for line in process.stdout:
-            print(line, end="", flush=True)
-            stdout_output.append(line)
-            if time.time() > deadline:
-                raise subprocess.TimeoutExpired(effective_command, timeout_seconds)
+        stdout_fd = process.stdout.fileno()
+        os.set_blocking(stdout_fd, False)
+        selector = selectors.DefaultSelector()
+        selector.register(stdout_fd, selectors.EVENT_READ)
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(effective_command, timeout_seconds)
+                events = selector.select(timeout=min(remaining, 1.0))
+                if events:
+                    try:
+                        chunk = os.read(stdout_fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        tail_text = decoder.decode(b"", final=True)
+                        if tail_text:
+                            print(tail_text, end="", flush=True)
+                            stdout_output.append(tail_text)
+                        break
+                    text = decoder.decode(chunk)
+                    if text:
+                        print(text, end="", flush=True)
+                        stdout_output.append(text)
+                elif process.poll() is not None:
+                    # Process exited; drain any buffered output before exiting.
+                    while True:
+                        try:
+                            chunk = os.read(stdout_fd, 4096)
+                        except BlockingIOError:
+                            break
+                        if not chunk:
+                            break
+                        text = decoder.decode(chunk)
+                        if text:
+                            print(text, end="", flush=True)
+                            stdout_output.append(text)
+                    tail_text = decoder.decode(b"", final=True)
+                    if tail_text:
+                        print(tail_text, end="", flush=True)
+                        stdout_output.append(tail_text)
+                    break
+        finally:
+            selector.close()
 
-        remaining = max(1.0, deadline - time.time())
+        remaining = max(1.0, deadline - time.monotonic())
         returncode = process.wait(timeout=remaining)
-        duration = time.time() - start_time
+        duration = time.monotonic() - start_time
         junit_case.elapsed_sec = duration
 
         full_output = "".join(stdout_output)
@@ -161,11 +201,17 @@ def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEO
                 os.killpg(os.getpgid(process.pid), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            if process.stdout is not None:
+                try:
+                    os.set_blocking(process.stdout.fileno(), True)
+                except OSError:
+                    pass
             output, _ = process.communicate()
-            if output:
-                print(output, end="", flush=True)
-                stdout_output.append(output)
-        duration = time.time() - start_time
+            tail_text = decoder.decode(output or b"", final=True)
+            if tail_text:
+                print(tail_text, end="", flush=True)
+                stdout_output.append(tail_text)
+        duration = time.monotonic() - start_time
         junit_case.elapsed_sec = duration
         reason = f"timeout after {timeout_seconds}s"
         print(f"Timeout: {test_name} ({reason})", flush=True)
@@ -187,7 +233,7 @@ def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEO
                 os.killpg(os.getpgid(process.pid), signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        duration = time.time() - start_time
+        duration = time.monotonic() - start_time
         junit_case.elapsed_sec = duration
         print(f"Exception: {test_name}, error: {exc}", flush=True)
         junit_case.add_error_info(message="Exception occurred", output=str(exc))

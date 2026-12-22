@@ -199,6 +199,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Preserve CI helper scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          CI_SCRIPTS_DIR="/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.runner }}/ci-scripts"
+          rm -rf "$CI_SCRIPTS_DIR"
+          mkdir -p "$CI_SCRIPTS_DIR"
+          cp -a .github/workflows/scripts/. "$CI_SCRIPTS_DIR/"
+
       - name: Checkout resolved target
         shell: bash
         env:
@@ -361,24 +370,25 @@ jobs:
             print(f"Testing installed wheel: sp_moe {sp_moe.__version__} ({pkg_dir}), PPUs={torch.cuda.device_count()}")
             PY
 
+            CI_SCRIPTS_DIR="$NAS_RESULT_DIR/ci-scripts"
             SUITE="${{ inputs.suite || 'checkin' }}"
             case "$SUITE" in
-              checkin) CASELIST="/workspace/source/.github/workflows/scripts/casecmd.list" ;;
-              full)    CASELIST="/workspace/source/.github/workflows/scripts/casecmd_full.list" ;;
+              checkin) CASELIST="$CI_SCRIPTS_DIR/casecmd.list" ;;
+              full)    CASELIST="$CI_SCRIPTS_DIR/casecmd_full.list" ;;
               *)       echo "Unsupported suite: $SUITE" >&2; exit 1 ;;
             esac
 
             export SP_MOE_NPROC_PER_NODE="${{ inputs.nproc_per_node || '8' }}"
             export SP_MOE_PYTHON_BIN="$(which python3)"
             set +e
-            python3 /workspace/source/.github/workflows/scripts/pr-sp-moe-ut.py \
+            python3 "$CI_SCRIPTS_DIR/pr-sp-moe-ut.py" \
               --caselist "$CASELIST" \
               --build-dir "$TEST_WORKDIR" \
               --output-xml "$TEST_WORKDIR/test-results.xml"
             TEST_EXIT_CODE=$?
             set -e
 
-            python3 /workspace/source/.github/workflows/scripts/generate-env-info.py \
+            python3 "$CI_SCRIPTS_DIR/generate-env-info.py" \
               --docker-image "${{ env.SAIL_IMAGE }}" \
               --output "$TEST_WORKDIR/env_info.json"
 
@@ -414,5 +424,5 @@ jobs:
             exit 0
           fi
 
-          python3 .github/workflows/scripts/display-test-summary.py \
+          python3 "$NAS_RESULT_DIR/ci-scripts/display-test-summary.py" \
             "$XML_FILE" --env-info "$ENV_FILE"
