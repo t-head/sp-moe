@@ -11,36 +11,51 @@ from .common import (
 )
 
 
-def _routing_cases(variants, rank, ranks, geometry, tokens):
-    yield 'rank_zero', variants
-    if (ranks, tokens, geometry[2:]) != (32, 128, (384, 6)):
+def _routing_cases(variants, rank, ranks, geometry, tokens, shared):
+    yield 'rank_zero', variants, None
+    experts, topk = geometry[2:]
+    local = experts // ranks
+    routes = tokens * topk
+    if (ranks, tokens, experts, topk) == (32, 128, 384, 6):
+        # Each of the 12 experts fits one M96 tile.
+        height = 96
+        even = [64] * local
+        edges_a = [1, 16, 17, 32, 33, 96, 96, 96, 96, 96, 96, 93]
+        edges_b = [47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 1]
+        cases = [('m96_even', (even, even)), ('m96_edges', (edges_a, edges_b))]
+    elif shared and ranks in (8, 16, 32) and (experts, topk) == (384, 6) and routes in (24 * local, 32 * local):
+        # Stay within the ring. Alternate full 16-row stripes with partial
+        # and empty ones, including an expert spilling into a second M48 tile.
+        height = 48
+        edges = [15, 16, 17, 31, 32, 33, 47, 48, 49]
+        rest = local - len(edges)
+        rows, extra = divmod(routes - sum(edges), rest)
+        edges.extend(rows + (e < extra) for e in range(rest))
+        cases = [('m48_even_edges', ([routes // local] * local, edges))]
+    else:
         return
 
-    # With 768 rows per rank, each expert fits one M96 tile. Alternate
-    # just below, at and above 16-row stripe boundaries in the same graph.
-    even = [64] * 12
-    edges_a = [1, 16, 17, 32, 33, 96, 96, 96, 96, 96, 96, 93]
-    edges_b = [47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 1]
-    topk = geometry[3]
-    routes = tokens * topk
     j = torch.arange(routes, device='cuda').view(tokens, topk) + rank * routes
-    for name, counts in [('m96_even', (even, even)), ('m96_edges', (edges_a, edges_b))]:
-        inputs = []
+    for name, counts in cases:
+        inputs, expected = [], []
         for v, (packed, scales, _, weights, dense) in enumerate(variants):
-            # Each run of 32 slots visits every owner once. The six slots
-            # of a token are distinct, and the rotation changes owners in B.
-            local = torch.tensor([e for e, n in enumerate(counts[v]) for _ in range(n)], device='cuda')
-            ids = ((j + 7 * v) % ranks) * len(even) + local[j // ranks]
+            # Each block of EP consecutive slots visits every owner once.
+            # The six slots of a token are distinct. Rotate owners in B.
+            expert = torch.tensor([e for e, n in enumerate(counts[v]) for _ in range(n)], device='cuda')
+            ids = ((j + 7 * v) % ranks) * local + expert[j // ranks]
             inputs.append((packed, scales, ids, weights, dense))
-        yield name, inputs
+            tiles = sum((n + height - 1) // height for n in counts[v])
+            expected.append((tiles, routes, height))
+        yield name, inputs, expected
 
 
-def _m96_ready(workspace):
-    # Queues.{tiles,total,pull}. Each of 12 tiles has six stripe tickets.
-    # Dynamic scheduling can claim one final ticket per dispatch CTA.
+def _stripes_ready(workspace, tiles, routes, height):
+    # Every CTA that claims stripes also claims exactly one exit ticket.
     q = workspace._role_meta[:15].cpu().tolist()
-    return (q[2] == 12 and q[7] == 768 and 72 <= q[14] <= 80
-            and workspace._tile_ready[:12].tolist() == [96] * 12)
+    blocks = workspace._placement[21].item()
+    tickets = tiles * (height // 16)
+    return (q[2] == tiles and q[7] == routes and blocks > 0 and q[14] == tickets + blocks
+            and workspace._tile_ready[:tiles].tolist() == [height] * tiles)
 
 
 def check_alternating(args, group, shared):
@@ -70,7 +85,7 @@ def check_alternating(args, group, shared):
     results = []
     separations = []
     try:
-        for name, variants in _routing_cases(inputs, rank, ranks, geometry, tokens):
+        for name, variants, credits in _routing_cases(inputs, rank, ranks, geometry, tokens, shared):
             references = [_ab_reference(ref, dense_ref, data, ranks, args.clamp) for data in variants]
             separations.append(_check_ab_references(
                 group, name, variants, references, workspace, launch, output, scratch))
@@ -96,7 +111,7 @@ def check_alternating(args, group, shared):
                 finite = bool(torch.isfinite(output).all())
                 # Reduce worst-case evidence. A stale result on any rank fails the entire replay.
                 exact, routed_ok, shared_ok = _ab_matches(workspace, output, *references[v])
-                credits_ok = name == 'rank_zero' or _m96_ready(workspace)
+                credits_ok = credits is None or _stripes_ready(workspace, *credits[v])
                 ok = finite and fixed and exact and routed_ok and shared_ok and credits_ok
                 info = torch.tensor([ok, fixed, finite, -current, previous, routed_ok, shared_ok, credits_ok],
                                     dtype=torch.float64, device='cpu')

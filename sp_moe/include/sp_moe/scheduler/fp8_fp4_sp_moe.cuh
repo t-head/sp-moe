@@ -4,8 +4,8 @@
 
 namespace sp_moe {
 
-// Each decode has a single publisher of start. No other kernel updates the
-// local output epoch until all producer streams have joined in finalize.
+// Compact dispatch elects one publisher per grid. Both dispatch paths
+// publish metadata when the routing tables are ready for this epoch.
 struct Queues {
     uint32_t start, arrived, tiles, metadata, active, peak, shallow, total;
     uint32_t ticket, ready;
@@ -34,9 +34,10 @@ constexpr int dispatch_threads = !CompactDecode ? 512 : 32 * (
 // without changing the number of slots or the pitch used by W2.
 template <int Rows>
 __device__ __forceinline__ int first_tile_rows(int count) {
-    if constexpr (Rows == 96) {
-        if (count > Rows && count <= 2 * 64)
-            return 64;
+    if constexpr (Rows == 64 || Rows == 80 || Rows == 96) {
+        constexpr int short_rows = Rows == 64 ? 48 : 64;
+        if (count > Rows && count <= 2 * short_rows)
+            return short_rows;
     }
     return Rows;
 }
@@ -56,7 +57,7 @@ constexpr int tile_n = Rows == 16 ? 128 : 256;
 // A 512-thread CTA moves 16 rows per pass. M48 uses two stripes so
 // tiles with at most 32 rows never have to retire an empty third stripe.
 template <int Rows>
-constexpr int PullGroups = (Rows == 32 || Rows == 48) ? 2 : Rows == 96 ? 6 :
+constexpr int PullGroups = (Rows == 32 || Rows == 48) ? 2 : Rows == 80 ? 5 : Rows == 96 ? 6 :
                            (Rows == 64 || Rows == 128) ? 4 : 0;
 
 // One ordered ticket stream makes each dependent W1 claim precede its W2
@@ -123,7 +124,10 @@ inline int routed_rows(const Launch& p) {
             if (rows <= 8) return 16;
             if (rows <= 16) return 32;
             if (rows <= 32) return 48;
-            if (rows <= 64) return 64;
+            // Near the M64 boundary many experts need a second weight pass.
+            // A five-panel slot absorbs those rows without another CTA.
+            if (rows < 56) return 64;
+            if (rows <= 64) return 80;
             if (rows <= 80) return 96;
             return rows <= 128 ? 128 : 192;
         }

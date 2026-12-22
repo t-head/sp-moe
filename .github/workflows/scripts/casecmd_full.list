@@ -1,4 +1,4 @@
-# SP-MoE full functional test commands (EP8 on ZW-M890P)
+# SP-MoE full functional test commands (EP8)
 # Covers default, boundary, and asymmetric sweeps plus 200-step readiness.
 
 # W4A8 routed & routed+SE full accuracy suites

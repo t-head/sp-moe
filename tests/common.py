@@ -17,12 +17,13 @@ import triton
 import triton.language as tl
 from triton.language import core
 
-DEFAULT_TOKENS = (1, 2, 4, 8, 16, 32, 64, 128, 192)
+DEFAULT_TOKENS = (1, 2, 4, 8, 16, 32, 64, 128, 192, 256)
 EAGER_REPEATS_PER_VARIANT = 3
 SCALE_SPANS = ((3, 3), (3, 4), (4, 3), (26, 26))
 FLASH41_READINESS_TOKENS = (
     0, 1, 2, 3, 8, 9, 17, 31, 32, 33, 39, 40, 63, 64, 65,
-    71, 72, 73, 95, 96, 97, 128, 139, 140, 159, 160, 161, 191, 192,
+    71, 72, 73, 95, 96, 97, 128, 139, 140, 159, 160, 161, 191, 192, 193,
+    220, 221, 255, 256,
 )
 MODEL_PRESETS = {
     'dsv4.1-flash': (5120, 2304, 384, 6),
@@ -611,7 +612,9 @@ def _decode_cases(args, ranks, runner_name):
         default, boundary, uneven = plan
         plans = {'default': uniform(default), 'boundary': uniform(boundary),
                  'asymmetric': asymmetric(uneven)}
-        cases = [(label, v) for label, vectors in plans.items() if label in labels for v in vectors]
+        # Limit built-in plans only. Explicit token requests must fit as given.
+        cases = [(label, v) for label, vectors in plans.items() if label in labels for v in vectors
+                 if args.capacity is None or max(v) <= args.capacity]
     if not cases or any(len(v) != ranks or min(v) < 0 for _, v in cases):
         raise ValueError('expected one nonnegative token count per rank in every case')
     return cases
@@ -688,7 +691,8 @@ def _report_json(report, *, indent=None):
     return json.dumps(clean(report), indent=indent, allow_nan=False)
 
 
-def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spans=None, ptpc_gate_up=None):
+def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spans=None,
+          ptpc_gate_up=None, expert_rows=None, geometry=None):
     import deep_gemm
 
     rank, ranks = group.rank(), group.size()
@@ -704,17 +708,18 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                     (args.capacity,) + (0,) * (ranks - 1)]
         if readiness and not shared_fp8_fp8_ptpc and ranks > 1:
             vectors.append((min(8, args.capacity),) + (0,) * (ranks - 1))
-    # Concentrate all routes on rank 0 while its small SE grid starts refilling.
-    # At the default capacity, W1 must retire slots before dispatch can finish.
+    # Concentrate routes on rank 0. At the default capacity the ring wraps
+    # while its small SE grid starts refilling.
     wrap_case = None
-    if has_asymmetric and shared_fp8_fp8_ptpc and not args.per_rank_tokens_list and ranks in (8, 16):
+    if (has_asymmetric and shared_fp8_fp8_ptpc and not args.per_rank_tokens_list
+            and ranks in (8, 16) and args.capacity >= 16):
         wrap_case = len(vectors)
         vectors.append((16,) + (max(args.tokens),) * (ranks - 1))
     cases_per_round = len(vectors)
     vectors *= args.replays
     if any(t < 0 or t > args.capacity for vector in vectors for t in vector):
         raise ValueError('every token count must fit capacity')
-    geometry = MODEL_PRESETS[args.model]
+    geometry = geometry or MODEL_PRESETS[args.model]
     hidden, intermediate, num_experts, topk = geometry
     x, ids, weights, routed, shared_fp8_fp8_ptpc_weights = workload(
         rank, ranks, args.capacity, geometry, shared_fp8_fp8_ptpc=shared_fp8_fp8_ptpc,
@@ -730,7 +735,16 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                 if span == 4:
                     # Only the first stripe crosses the compact format's limit.
                     sf[0, 0, 0] = 123
-    if args.mask:
+    if expert_rows is not None:
+        # Pair ranks across the two halves of the group and preserve exact counts on replay.
+        peer = (rank + ranks // 2) % ranks
+        local = num_experts // ranks
+        ids.fill_(-1)
+        for slot, rows in enumerate(expert_rows[peer % 2]):
+            ids[:rows, slot] = peer * local + slot
+        target = torch.zeros(local, dtype=torch.int32, device=ids.device)
+        target[:topk] = target.new_tensor(expert_rows[rank % 2])
+    elif args.mask:
         ids[::2, 0] = -1
         ids[::3, min(1, topk - 1)] = num_experts
         weights[::2, min(2, topk - 1)] = 0
@@ -750,7 +764,6 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
         # Both paths ignore invalid routes. MegaMoE uses -1 for masked slots.
         mega_ids = ids.masked_fill((ids < 0) | (ids >= num_experts), -1)
         mega_inputs = (x, mega_ids)
-        mega_alternate = (x.flip(0), mega_ids.flip(0)) if args.replays > 1 else None
     packed_routed_weights = transform(*routed)
     if scale_spans is not None:
         for layer, (pair, span) in enumerate(zip(packed_routed_weights, scale_spans), 1):
@@ -767,7 +780,11 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
         if shared_fp8_fp8_ptpc:
             fp8, sf = shared_inputs
             flipped_shared = fp8.view(torch.uint8).flip(0).view(torch.float8_e4m3fn), sf.flip(0)
-        alternate = (packed.view(torch.uint8).flip(0).view(packed.dtype), scales.flip(0), ids.flip(0), weights.flip(0), flipped_shared)
+        alternate_ids = ids if expert_rows is not None else ids.flip(0)
+        alternate = (packed.view(torch.uint8).flip(0).view(packed.dtype), scales.flip(0),
+                     alternate_ids, weights.flip(0), flipped_shared)
+        if mega is not None:
+            mega_alternate = (x.flip(0), alternate_ids if expert_rows is not None else mega_ids.flip(0))
 
     out_storage = torch.empty(x.numel() + 2, dtype=x.dtype, device=x.device)
     # Keep the final destination poisoned without inserting work between graph calls.
@@ -823,7 +840,7 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                     shared = _unpack_down_output(workspace._shared_scratch[-1][:tokens])
                     valid &= metrics.compare(shared, shared_expected, 'shared_exact', 'sp_shared_max_abs')
                 # Accuracy observes each launch. Readiness can group consecutive calls.
-                expected_stats.add_(ref.counts, alpha=calls)
+                expected_stats.add_(ref.counts if expert_rows is None else target, alpha=calls)
                 stats_match = (stats == expected_stats).all()
                 metrics.matches['stats'].append(stats_match)
                 valid &= stats_match
@@ -911,10 +928,12 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                     result.update(ptpc_gate_up=ptpc_gate_up, activation_clamp=args.clamp)
                 if case_index == wrap_case:
                     result['routing'] = 'rank0'
+                if expert_rows is not None:
+                    result.update(routing='expert_rows', expert_rows=expert_rows)
                 category = args.cases[case_index][0] if case_index < len(args.cases) else 'asymmetric'
                 baseline = 'independent' if mega is None else ('mega_moe_ptpc' if serial is not None else 'mega_moe')
-                result.update(case_category=category, baseline=baseline, eager_repeats=args.sp_replays,
-                              graph_repeats=args.sp_replays)
+                result.update(case_category=category, num_experts=num_experts, baseline=baseline,
+                              eager_repeats=args.sp_replays, graph_repeats=args.sp_replays)
             if paired:
                 result['mega_input_exact'] = True
                 if shared_fp8_fp8_ptpc:
@@ -1007,9 +1026,13 @@ def main(*, cases, shared_fp8_fp8_ptpc=False, check_alternating=None):
             args.tokens = [args.num_tokens]
         elif args.seed is not None:
             parser.error('--seed requires --num-tokens')
-        os.environ.setdefault('SP_MOE_VERIFY_MASK', '1')
+        if alternating and cases.PRECISION == 'w4a4':
+            # Fixed-address stripe checks need the actual dispatch grid size.
+            os.environ['SP_MOE_VERIFY_MASK'] = '1'
+        else:
+            os.environ.setdefault('SP_MOE_VERIFY_MASK', '1')
         if args.tokens is None:
-            args.tokens = FLASH41_READINESS_TOKENS
+            args.tokens = [t for t in FLASH41_READINESS_TOKENS if args.capacity is None or t <= args.capacity]
         if args.calls_per_case < 1:
             parser.error('expected positive calls per case')
     if suite:
@@ -1024,7 +1047,7 @@ def main(*, cases, shared_fp8_fp8_ptpc=False, check_alternating=None):
         if args.capacity is None and not explicit_counts:
             args.capacity = DEFAULT_TOKENS[-1]
         args.tokens = [max(v) for _, v in args.cases]
-    if min(args.tokens) < 0:
+    if not args.tokens or min(args.tokens) < 0:
         parser.error('expected nonnegative token counts')
     if args.capacity is None:
         args.capacity = max(1, max(args.tokens))
@@ -1054,18 +1077,26 @@ def main(*, cases, shared_fp8_fp8_ptpc=False, check_alternating=None):
                             shared_fp8_fp8_ptpc=shared_fp8_fp8_ptpc, readiness=readiness)
             if suite and not explicit_counts and any(k == 'boundary' for k, _ in args.cases):
                 boundary = argparse.Namespace(**vars(args))
-                boundary.cases = [('boundary', (16,) * world)]
+                boundary.cases = [('boundary', (min(16, args.capacity),) * world)]
                 boundary.asymmetric = False
+                geometry = MODEL_PRESETS[args.model]
                 if cases.PRECISION == 'w4a8':
                     cases.check_scale_bounds()
-                    geometry = MODEL_PRESETS[args.model]
-                    for skew, vectors, spans in cases.tile_boundaries(geometry, world, requested_capacity):
-                        tile = argparse.Namespace(**vars(boundary))
-                        tile.cases = [('boundary', v) for v in vectors]
-                        tile.capacity = requested_capacity or max(map(max, vectors))
-                        tile.skew = args.skew or skew
-                        results.extend(check(tile, group, cases=cases, shared_fp8_fp8_ptpc=shared_fp8_fp8_ptpc,
-                                             scale_spans=spans))
+                    tiles = cases.tile_boundaries(geometry, world)
+                else:
+                    tiles = cases.tile_boundaries(geometry, world, shared_fp8_fp8_ptpc)
+                for skew, vectors, options in tiles:
+                    if requested_capacity is not None:
+                        vectors = [v for v in vectors if max(v) <= requested_capacity]
+                        if not vectors:
+                            continue
+                    tile = argparse.Namespace(**vars(boundary))
+                    tile.cases = [('boundary', v) for v in vectors]
+                    tile.capacity = requested_capacity or max(map(max, vectors))
+                    tile.skew = args.skew or skew
+                    tile.mask = args.mask and not skew
+                    results.extend(check(tile, group, cases=cases, shared_fp8_fp8_ptpc=shared_fp8_fp8_ptpc,
+                                         **options))
                 # Cross the 3/4-step boundary independently and exercise the W4A8 limit.
                 for spans in SCALE_SPANS:
                     results.extend(check(boundary, group, cases=cases, shared_fp8_fp8_ptpc=shared_fp8_fp8_ptpc,

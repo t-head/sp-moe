@@ -10,10 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       matrix:
-        description: 'Board matrix as a JSON array; one wheel comes from the first leg'
+        description: 'JSON board array (defaults to SP_MOE_PPU_MATRIX); the first board supplies the wheel'
         required: false
         type: string
-        default: '["ZW-M890P"]'
       suite:
         description: 'Test suite to run before upload: checkin or full'
         required: false
@@ -55,7 +54,7 @@ jobs:
     name: Build & Test
     uses: ./.github/workflows/sp-moe-ut-test-ppu.yml
     with:
-      matrix: ${{ inputs.matrix || '["ZW-M890P"]' }}
+      matrix: ${{ inputs.matrix }}
       suite: ${{ inputs.suite || 'checkin' }}
       sail_image: ${{ inputs.sail_image }}
       target_ref: ${{ inputs.target_ref }}

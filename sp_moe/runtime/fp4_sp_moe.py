@@ -118,8 +118,8 @@ class FP4SPSymmBuffer:
         self._role_meta = torch.zeros(16 + 2 * layout.local_experts, dtype=torch.int32, device=device)
         self._placement = None
         if int(os.environ.get('SP_MOE_VERIFY_MASK', '0')):
-            # Four words per role, then a sticky W1 completion observation.
-            self._placement = torch.zeros(21, dtype=torch.int32, device=device)
+            # Four words per role, then the sticky W1 observation and dispatch grid size.
+            self._placement = torch.zeros(22, dtype=torch.int32, device=device)
         self._allocate_routed(layout, device, rows, max_tiles)
         self._retired = torch.empty(max_tiles * 2, dtype=torch.int32, device=device)
         self._tile_ready = torch.empty(max_tiles, dtype=torch.int32, device=device)

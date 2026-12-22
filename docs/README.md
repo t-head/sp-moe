@@ -2,13 +2,15 @@
 
 [Accuracy tests](#accuracy-tests) · [Benchmarks](#benchmarks) · [Test and benchmark configuration](#test-and-benchmark-configuration)
 
-Follow the [installation guide](../README.md#installation) and run the commands below from the repository root. The [DSV4.1-Flash preset](../tests/common.py) defines the MoE layer dimensions, routed expert count and top-k. The tests and benchmarks generate synthetic activations, expert weights and routing data without loading a model checkpoint.
+Follow the [installation guide](../README.md#installation) and run the commands below from the repository root. The [DSV4.1-Flash preset](../tests/common.py) defines the MoE layer dimensions, the default routed expert count and top-k. The tests and benchmarks generate synthetic activations, expert weights and routing data without loading a model checkpoint.
 
 The test suite uses [DeepGEMM-for-sail](https://github.com/t-head/DeepGEMM-for-sail) for the quantized reference and MegaMoE baseline. The serial shared expert baseline also uses Sail Triton. Both packages are pinned in [requirements.txt](../requirements.txt) and are optional for inference.
 
 ## Accuracy tests
 
-Run `test` for the full suite or select `--case-category default`, `boundary` or `asymmetric`. Both precisions cover compact and full weight packets for W1 and W2, including mixed formats. The `run_se.sh` and `run_fp4_se.sh` runners add a fused W8A8 shared expert (SE) with per-token activation scales and per-channel weight scales (PTPC).
+Run `test` for the full suite or select `--case-category default`, `boundary` or `asymmetric`. The asymmetric suite pairs 0, 1 and 16 local tokens on rank 0 with 192 or 256 tokens on each other rank. For both precisions with and without SE, it also checks 1 versus 248, 255 and 256 tokens in both directions and alternates 192 and 256 tokens across ranks. An explicit `--capacity` filters built-in cases by their largest per-rank token count. Explicit token counts must fit the requested capacity.
+
+Both precisions cover compact and full weight packets for W1 and W2, including mixed formats. The `run_se.sh` and `run_fp4_se.sh` runners add a fused W8A8 shared expert (SE) with per-token activation scales and per-channel weight scales (PTPC).
 
 ### W4A8
 
@@ -16,10 +18,10 @@ Run `test` for the full suite or select `--case-category default`, `boundary` or
 bash scripts/run.sh test --case-category default
 bash scripts/run.sh test
 bash scripts/run_se.sh test
-bash scripts/run_se.sh readiness --num-tokens 192 --steps 200
+bash scripts/run_se.sh readiness --num-tokens 256 --steps 200
 ```
 
-The [W4A8 reference](../tests/sp_moe_cases.py) uses E4M3 × E5M2 with FP32 accumulation for W1. It rounds the SwiGLU result to BF16 before per-token FP8 quantization. The boundary cases cover tile transitions and repeat all four combinations of weight formats at the first token counts that select M96 and M192. Larger cases use a separate workspace and respect an explicit capacity limit.
+The [W4A8 reference](../tests/sp_moe_cases.py) uses E4M3 × E5M2 with FP32 accumulation for W1. It rounds the SwiGLU result to BF16 before per-token FP8 quantization. The boundary cases exercise all four combinations of W1 and W2 weight formats at the first token counts that select M80, M96 and M192. M80 starts at 441 tokens per rank on EP8 and 221 on EP16. On EP16, the `expert_rows` cases fix the receive counts for the first six experts on each rank, even with `--mask` or repeated input replays. The JSON field `expert_rows` lists the target counts for even and odd ranks. Larger boundary cases use a separate workspace.
 
 ### W4A4
 
@@ -28,10 +30,13 @@ bash scripts/run_fp4.sh test
 bash scripts/run_fp4.sh readiness --num-tokens 192 --steps 200
 bash scripts/run_fp4_se.sh test
 bash scripts/run_fp4_se.sh test --case-category asymmetric
-bash scripts/run_fp4_se.sh readiness --num-tokens 192 --mode eager --steps 200
+bash scripts/run_fp4_se.sh readiness --num-tokens 192 --mode graph --steps 200  # EP8
+bash scripts/run_fp4_se.sh readiness --num-tokens 128 --mode graph --steps 200  # EP16
 ```
 
-The [W4A4 input quantizer](../tests/fp4_sp_moe_cases.py) uses the same BF16 `amax / 6` rule as MegaMoE for each group of 32 values. W4A4 requantizes the FP32 SwiGLU result to MXFP4 using the smallest power of two covering `max(amax, 1e-10) / 6`.
+The [W4A4 input quantizer](../tests/fp4_sp_moe_cases.py) uses the same BF16 `amax / 6` rule as MegaMoE for each group of 32 values. W4A4 requantizes the FP32 SwiGLU result to MXFP4 using the smallest power of two covering `max(amax, 1e-10) / 6`. The W4A4 boundary suite checks the M128 split with fixed per-expert row counts. On compact shared-expert runs it also reuses a workspace across the first three M128/M192 transitions, including ranks on opposite sides of each threshold.
+
+On EP8 and EP16 the W4A4 shared-expert boundary suite also tests 14 routed experts per rank (112 and 224 total). With one dispatch CE, this configuration exercises the M192 and M256 shared tiles, the transition to three M128 shared tiles, and asymmetric inputs in both directions. The hidden dimensions and top-k stay fixed. The JSON field `num_experts` identifies the total routed expert count. The default boundary suite allocates separate workspaces for larger cases. An explicit `--capacity` skips cases above the limit.
 
 ### Reference checks
 
@@ -45,11 +50,13 @@ In the JSON report, `sp_rank_passes` counts ranks that passed the SP MoE checks.
 
 Use `readiness --num-tokens T` to alternate two inputs at fixed addresses. The test checks the final output, routed returns and any shared expert output bit for bit against their references. Choose a `--clamp` that produces distinct, finite outputs on every rank. The optional `--seed` applies only to this test. Use `--mode eager` to run without graph capture.
 
+Fixed-address W4A4 tests enable placement tracing to record the dispatch grid size, even if `SP_MOE_VERIFY_MASK=0`. With SE, the tests at 192 and 256 tokens on EP8 or 96 and 128 on EP16 also alternate balanced routing with 15/16/17, 31/32/33 and 47/48/49 rows per expert. They check that the M48 ticket count equals the number of stripes plus one exit ticket per launched dispatch CTA, and that every tile has exactly 48 readiness credits.
+
 Omit `--num-tokens` for variable-length inputs. With `--calls-per-case N`, the test checks the final output and cumulative receive counts after N consecutive calls. For N greater than one, graph mode writes earlier results to a separate buffer so a missing final write cannot reuse them. Use `--debug` for diagnostics in this mode.
 
 ## Benchmarks
 
-The [benchmark driver](../benchmarks/common.py) measures graph replay with staged inputs at 1, 2, 4, 8, 16, 32, 64, 128 and 192 tokens per rank by default. Use `--tokens` to select token counts per rank, `--mode eager` to time eager calls or `--arm sp` to measure SP MoE alone.
+The [benchmark driver](../benchmarks/common.py) measures graph replay with staged inputs at 1, 2, 4, 8, 16, 32, 64, 128, 192 and 256 tokens per rank by default. Use `--tokens` to select token counts per rank, `--mode eager` to time eager calls or `--arm sp` to measure SP MoE alone.
 
 ### W4A8
 
@@ -66,6 +73,13 @@ For W4A8, `--include-pre-dispatch` adds routed input quantization and staging to
 bash scripts/run_fp4.sh bench --warmup 10 --iters 100 --repeats 30
 bash scripts/run_fp4_se.sh bench --warmup 10 --iters 100 --repeats 30
 ```
+
+### DSV4.1-Flash accuracy and decode performance on EP8 and EP16
+
+| Routed precision | Routed only | With shared expert |
+| --- | --- | --- |
+| W4A8 | [Report](sp_moe.md) · [Chart](dsv41_flash_sp_moe.png) | [Report](sp_moe_se.md) · [Chart](dsv41_flash_sp_moe_se.png) |
+| W4A4 | [Report](fp4_sp_moe.md) · [Chart](dsv41_flash_fp4_sp_moe.png) | [Report](fp4_sp_moe_se.md) · [Chart](dsv41_flash_fp4_sp_moe_se.png) |
 
 ### Timing and speedup
 

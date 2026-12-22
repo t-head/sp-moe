@@ -104,13 +104,24 @@ build_asym_vectors() {
         reduced+=("${vectors[$index]}")
     done
     REPLY=$(IFS=';'; echo "${reduced[*]}")
-    # Keep a short receiver with busy peers even when sampling drops its pivot.
-    local receivers=(0 1 16)
-    # W4A8 changes the shared-expert refill policy across the first two gate waves.
+    # Alternate the two largest decode sizes, then pair each with a short receiver.
+    local busy=("${DECODE_TOKENS_PER_RANK[@]: -2}") receivers=(0 1 16) size
     if [[ $operator == sp_moe* ]]; then receivers+=(2 3); fi
-    for value in "${receivers[@]}"; do
-        csv=$value
-        for (( rank=1; rank<world_size; rank++ )); do csv+=",$DECODE_MAX_TOKENS_PER_RANK"; done
+    vector=()
+    for (( rank=0; rank<world_size; rank++ )); do
+        vector+=("${busy[rank % 2]}")
+    done
+    REPLY+=";$(IFS=,; echo "${vector[*]}")"
+    local pairs=() pair
+    for size in "${busy[@]}"; do
+        for value in "${receivers[@]}"; do pairs+=("$value/$size"); done
+    done
+    # Exercise both directions of a large rank imbalance in all four operators.
+    pairs+=(1/248 248/1 1/255 255/1 256/1)
+    for pair in "${pairs[@]}"; do
+        csv=${pair%/*}
+        size=${pair#*/}
+        for (( rank=1; rank<world_size; rank++ )); do csv+=",$size"; done
         if [[ ";$REPLY;" != *";$csv;"* ]]; then REPLY+=";$csv"; fi
     done
 }
@@ -154,7 +165,7 @@ run_sp_moe() {
     done
 
     if [[ $stage == test || $stage == --print-case-plan ]]; then
-        local DECODE_TOKENS_PER_RANK=(1 2 4 8 16 32 64 128 192)
+        local DECODE_TOKENS_PER_RANK=(1 2 4 8 16 32 64 128 192 256)
         local DECODE_MAX_TOKENS_PER_RANK=${DECODE_TOKENS_PER_RANK[-1]}
         local REPLY boundary_csv
         build_boundary_csv "$world_size"

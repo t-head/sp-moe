@@ -22,6 +22,44 @@ def validate_world(parser, world):
         parser.error('SP MoE tests require torchrun')
 
 
+def tile_boundaries(geometry, ranks, shared):
+    hidden, intermediate, experts, topk = geometry
+    local = experts // ranks
+    if ranks not in (8, 16, 32) or local > 64:
+        return
+
+    # Keep adjacent grids in one workspace, including mixed grids across ranks.
+    if shared:
+        vectors = []
+        for rows in (128, 192, 256):
+            last = rows * local // topk
+            vectors.extend([(last,) * ranks, (last + 1,) * ranks, (last, last + 1) * (ranks // 2)])
+            if rows == 128:
+                vectors.extend([(last,) + (1,) * (ranks - 1), (1,) + (last,) * (ranks - 1)])
+        # Exercise three shared tiles with the routed M128 schedule in both directions.
+        first = max(257, 80 * local // topk + 1)
+        if first <= min(3 * 128, 128 * local // topk):
+            vectors.extend([(first,) + (1,) * (ranks - 1), (1,) + (first,) * (ranks - 1)])
+        yield False, vectors, {}
+
+        # The standard EP8/16 shapes never select the M256 shared tile.
+        # Keep the model dimensions and give each rank 14 routed experts.
+        if ranks in (8, 16):
+            last = 80 * 14 // topk
+            vectors = [(n,) * ranks for n in (last, last + 1, 192, 193, 248, 255, 256, 257)]
+            vectors.append((192, 256) * (ranks // 2))
+            for n in (248, 255, 256):
+                vectors.extend([(n,) + (1,) * (ranks - 1), (1,) + (n,) * (ranks - 1)])
+            yield False, vectors, {'geometry': (hidden, intermediate, 14 * ranks, topk)}
+
+    # Force both sides of the M128 split independently of the local token estimate.
+    tokens = max(193, 80 * local // topk + 1)
+    if tokens * topk <= 128 * local:
+        yield False, [(tokens,) * ranks], {
+            'expert_rows': ((95, 96, 97, 127, 128, 129), (1, 32, 33, 191, 192, 193)),
+        }
+
+
 def scale_layout_matches(pair, span):
     # Compact packets carry int32 origins. Full packets expose inline UE8M0 bytes.
     return pair[1].dtype == (torch.int32 if span <= 3 else torch.uint8)
@@ -42,7 +80,8 @@ def quantize(x):
 @triton.jit
 def _w1_fp32(X, XS, W, WS, Out, M, N: tl.constexpr, K: tl.constexpr):
     # Match MXFP4 K64 accumulation before SwiGLU. BF16 dot products round differently.
-    expert = tl.program_id(2)
+    # Packed W1 exceeds 2 GiB on EP1 and EP2. Widen before multiplying the expert stride.
+    expert = tl.program_id(2).to(tl.int64)
     rows = expert * M + tl.program_id(1) * 16 + tl.arange(0, 16)
     cols = tl.program_id(0) * 64 + tl.arange(0, 64)
     acc = tl.full((16, 64), 0., tl.float32)
