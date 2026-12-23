@@ -1,0 +1,428 @@
+name: sp-moe ut test
+
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        description: 'JSON array of PPU runner board types (SP MoE targets PPU 1.5 / ZW-M890P)'
+        required: false
+        type: string
+        default: '["ZW-M890P"]'
+      suite:
+        description: 'Test suite to run: checkin (fast PR coverage) or full (all categories + 200-step readiness)'
+        required: false
+        type: string
+        default: checkin
+      nproc_per_node:
+        description: 'Number of PPU cards per pod (SP MoE single-node tests default to EP8)'
+        required: false
+        type: string
+        default: '8'
+      sail_image:
+        description: 'Container image for the build/test pod. Empty uses the default image pinned in env.'
+        required: false
+        type: string
+        default: ''
+      target_ref:
+        description: 'sp-moe PR URL, branch name, release tag (x.y.z+va.b.c) or commit id. Empty builds the checked-out ref.'
+        required: false
+        type: string
+        default: ''
+      deepgemm_ref:
+        description: 't-head/DeepGEMM-for-sail ref to build when deep_gemm is not pre-installed in the image'
+        required: false
+        type: string
+        default: '52a0952c75ed17cf8dd3c36cb8298333c8da08e3'
+      fast:
+        description: 'Compile only: skip wheel install, functional tests and summary, keep the staged wheel.'
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      repo:
+        description: 'Source repository used for the build'
+        value: ${{ jobs.build-test.outputs.repo }}
+      commit:
+        description: 'Source commit used for the build'
+        value: ${{ jobs.build-test.outputs.commit }}
+      branch:
+        description: 'Source branch used for the build'
+        value: ${{ jobs.build-test.outputs.branch }}
+      tag:
+        description: 'Tags pointing at the built commit'
+        value: ${{ jobs.build-test.outputs.tag }}
+  workflow_dispatch:
+    inputs:
+      matrix:
+        description: 'JSON array of PPU runner board types (SP MoE targets PPU 1.5 / ZW-M890P)'
+        required: false
+        type: string
+        default: '["ZW-M890P"]'
+      suite:
+        description: 'Test suite to run: checkin or full'
+        required: false
+        type: choice
+        options:
+          - checkin
+          - full
+        default: checkin
+      nproc_per_node:
+        description: 'Number of PPU cards per pod (SP MoE single-node tests default to EP8)'
+        required: false
+        type: string
+        default: '8'
+      sail_image:
+        description: 'Container image for the build/test pod. Empty uses the default image pinned in env.'
+        required: false
+        type: string
+        default: ''
+      target_ref:
+        description: 'sp-moe PR URL, branch name, release tag (x.y.z+va.b.c) or commit id. Empty builds the checked-out ref.'
+        required: false
+        type: string
+        default: ''
+      deepgemm_ref:
+        description: 't-head/DeepGEMM-for-sail ref to build when deep_gemm is not pre-installed in the image'
+        required: false
+        type: string
+        default: '52a0952c75ed17cf8dd3c36cb8298333c8da08e3'
+      fast:
+        description: 'Compile only: skip wheel install, functional tests and summary, keep the staged wheel.'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  SAIL_IMAGE: ${{ inputs.sail_image || 'download.t-head.cn/docker_release/pytorch:sdk2.2.0-2.13.0-ubuntu24.04-hggcrt3-py312-20261005' }}
+
+jobs:
+  # Resolve the target once so every leg builds the same immutable commit.
+  resolve:
+    name: Resolve target
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.target.outputs.commit }}
+      branch: ${{ steps.target.outputs.branch }}
+      tag: ${{ steps.target.outputs.tag }}
+      requested: ${{ steps.target.outputs.requested }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve target ref
+        id: target
+        shell: bash
+        env:
+          TARGET_REF_INPUT: ${{ inputs.target_ref }}
+        run: |
+          set -euo pipefail
+          raw="${TARGET_REF_INPUT//[[:space:]]/}"
+          raw="${raw%%[?#]*}"
+          branch=""
+          requested=false
+          if [[ -z "$raw" ]]; then
+            commit="$(git rev-parse --verify "HEAD^{commit}")"
+            branch="$(git symbolic-ref --quiet --short HEAD || true)"
+          else
+            requested=true
+            if [[ ! "$raw" =~ ^[A-Za-z0-9][A-Za-z0-9._/@:+-]*$ ]]; then
+              echo "::error::Unsupported target_ref '$TARGET_REF_INPUT': expected a PR URL, branch name, release tag or commit id"
+              exit 1
+            fi
+            case "$raw" in
+              https://github.com/*/pull/*|http://github.com/*/pull/*)
+                repo_path="${raw#*://github.com/}"
+                pr_repo="${repo_path%%/pull/*}"
+                num="${repo_path#*/pull/}"
+                num="${num%%/*}"
+                if [[ "$pr_repo" != "${GITHUB_REPOSITORY}" ]] || [[ ! "$num" =~ ^[0-9]+$ ]]; then
+                  echo "::error::PR URL must point to ${GITHUB_REPOSITORY}/pull/<number> (got '$raw')"
+                  exit 1
+                fi
+                git fetch --no-tags origin "+refs/pull/${num}/head:refs/remotes/origin/pr/${num}"
+                commit="$(git rev-parse --verify "refs/remotes/origin/pr/${num}^{commit}")"
+                ;;
+              *)
+                if [[ "$raw" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                  commit="$(git rev-parse --verify --quiet "refs/tags/${raw}^{commit}")" || {
+                    git fetch --no-tags origin "refs/tags/${raw}:refs/tags/${raw}"
+                    commit="$(git rev-parse --verify "refs/tags/${raw}^{commit}")"
+                  }
+                elif [[ "$raw" =~ ^[0-9]+$ ]] && [[ ${#raw} -ne 40 ]]; then
+                  echo "::error::Bare PR numbers are not supported: pass the PR URL, a branch name, a release tag or a commit id (got '$raw')"
+                  exit 1
+                elif git rev-parse --verify --quiet "refs/remotes/origin/${raw}^{commit}" > /dev/null; then
+                  commit="$(git rev-parse --verify "refs/remotes/origin/${raw}^{commit}")"
+                elif git rev-parse --verify --quiet "${raw}^{commit}" > /dev/null; then
+                  commit="$(git rev-parse --verify "${raw}^{commit}")"
+                else
+                  git fetch --no-tags origin "$raw"
+                  commit="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
+                fi
+                ;;
+            esac
+            if [[ "$(git rev-parse --verify --quiet "refs/remotes/origin/${raw}^{commit}" || true)" == "$commit" ]]; then
+              branch="$raw"
+            fi
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "tag=$(git tag --points-at "$commit" | paste -sd ',' -)" >> "$GITHUB_OUTPUT"
+          echo "requested=$requested" >> "$GITHUB_OUTPUT"
+          echo "Target ref: ${raw:-<triggering ref>} -> $commit"
+
+  build-test:
+    name: Build & Test (${{ matrix.runner }})
+    needs: resolve
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 360
+    outputs:
+      repo: ${{ steps.source.outputs.repo }}
+      commit: ${{ steps.source.outputs.commit }}
+      branch: ${{ steps.source.outputs.branch }}
+      tag: ${{ steps.source.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJson(inputs.matrix || '["ZW-M890P"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Preserve CI helper scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          CI_SCRIPTS_DIR="/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.runner }}/ci-scripts"
+          rm -rf "$CI_SCRIPTS_DIR"
+          mkdir -p "$CI_SCRIPTS_DIR"
+          cp -a .github/workflows/scripts/. "$CI_SCRIPTS_DIR/"
+
+      - name: Checkout resolved target
+        shell: bash
+        env:
+          TARGET_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$TARGET_COMMIT" ]]; then
+            if ! git checkout --detach "$TARGET_COMMIT"; then
+              git fetch --no-tags origin "$TARGET_COMMIT"
+              git checkout --detach FETCH_HEAD
+            fi
+          fi
+
+      - name: Record source information used for the build
+        id: source
+        shell: bash
+        env:
+          SOURCE_REPO: ${{ github.repository }}
+          TARGET_COMMIT: ${{ needs.resolve.outputs.commit }}
+          TARGET_BRANCH: ${{ needs.resolve.outputs.branch }}
+          TARGET_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$TARGET_COMMIT" ]]
+          printf 'repo=%s\n' "$SOURCE_REPO" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
+          printf 'branch=%s\n' "$TARGET_BRANCH" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$TARGET_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build and Test on PPU
+        id: ppu-test
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: ${{ env.SAIL_IMAGE }}
+          nnodes: 0
+          nproc_per_node: ${{ inputs.nproc_per_node || '8' }}
+          node_selector: "board-type=${{ matrix.runner }}"
+          namespace: ppu-sched
+          timeout_minutes: 300
+          command: |
+            set -ex
+            cd /workspace/source
+            unset PIP_INDEX_URL
+            git config --global --unset-all url.https://ai-gerrit.eng.t-head.cn/Public/Github/.insteadOf 2>/dev/null || true
+            git config --global --add safe.directory '*'
+
+            # PPU SDK and PyTorch for Sail are pre-installed in the container image.
+            source /usr/local/PPU_SDK/envsetup.sh || true
+            which hgcc || true
+            echo "PPU_SDK=${PPU_SDK:-}"
+
+            pip install "setuptools==69.5.1" wheel ninja junit-xml
+
+            # Write build logs outside the repo so `git status --porcelain` stays clean
+            # and setup.py does not append `.dirty` to the wheel version.
+            LOG_FILE="/tmp/build.log"
+            ERROR_LOG="/tmp/error.log"
+            NAS_RESULT_DIR="/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.runner }}"
+
+            rm -rf build dist sp_moe.egg-info
+            export MAX_JOBS=16
+            echo "Building sp_moe wheel..."
+            if python3 setup.py bdist_wheel > "$LOG_FILE" 2> "$ERROR_LOG"; then
+              echo "✅ Build succeeded!"
+              echo "----- last 200 lines of $LOG_FILE -----"
+              tail -n 200 "$LOG_FILE"
+            else
+              EXIT_CODE=$?
+              echo "Build failed with exit code $EXIT_CODE"
+              cat "$ERROR_LOG"
+              echo "----- last 1000 lines of $LOG_FILE -----"
+              tail -n 1000 "$LOG_FILE"
+              mkdir -p "$NAS_RESULT_DIR"
+              cp "$LOG_FILE" "$ERROR_LOG" "$NAS_RESULT_DIR/" 2>/dev/null || true
+              exit 1
+            fi
+
+            # Verify wheel layout (compiled extension + bundled device headers).
+            python3 - dist/sp_moe-*.whl <<'PY'
+            import sys
+            from zipfile import ZipFile
+
+            if len(sys.argv) != 2:
+                raise SystemExit(f"Expected 1 wheel, got: {sys.argv[1:]}")
+            with ZipFile(sys.argv[1]) as zf:
+                entries = set(zf.namelist())
+            assert any(e.startswith("sp_moe/_C.") and e.endswith(".so") for e in entries), "Missing sp_moe/_C*.so"
+            assert any(e.startswith("sp_moe/include/sp_moe/") and e.endswith(".cuh") for e in entries), "Missing sp_moe .cuh headers"
+            print(f"Verified wheel {sys.argv[1]} ({len(entries)} files)")
+            PY
+
+            # Stage on NAS before testing so a failed suite still retains the wheel artifact.
+            mkdir -p "$NAS_RESULT_DIR/wheels"
+            cp dist/*.whl "$NAS_RESULT_DIR/wheels/"
+
+            if [[ '${{ inputs.fast }}' == 'true' ]]; then
+              echo "Fast mode: skipping wheel install and functional tests"
+              exit 0
+            fi
+
+            echo "Installing built wheel..."
+            pip uninstall -y sp-moe sp_moe || true
+            pip install --no-deps --force-reinstall dist/*.whl
+
+            # Ensure deep_gemm is available for the independent quantized reference in tests/.
+            if ! python3 -c "import deep_gemm" 2>/dev/null; then
+              DEEPGEMM_REF="${{ inputs.deepgemm_ref || '52a0952c75ed17cf8dd3c36cb8298333c8da08e3' }}"
+              DEEPGEMM_SRC="/tmp/deep_gemm_src"
+              echo "deep_gemm not pre-installed in image; building t-head/DeepGEMM-for-sail @ $DEEPGEMM_REF..."
+              rm -rf "$DEEPGEMM_SRC"
+              git clone --recurse-submodules https://github.com/t-head/DeepGEMM-for-sail.git "$DEEPGEMM_SRC"
+              git -C "$DEEPGEMM_SRC" checkout --detach "$DEEPGEMM_REF"
+              git -C "$DEEPGEMM_SRC" submodule sync --recursive
+              git -C "$DEEPGEMM_SRC" submodule update --init --recursive
+              pip install "setuptools-scm==9.2.2"
+              (
+                cd "$DEEPGEMM_SRC"
+                DG_EXTRA_CFLAGS=""
+                for hdr in "${PPU_SDK:-/usr/local/PPU_SDK}/targets/x86_64-linux/include/acsolverDn.h" "${PPU_SDK:-/usr/local/PPU_SDK}/include/acsolverDn.h"; do
+                  if [[ -f "$hdr" ]]; then
+                    DG_EXTRA_CFLAGS="-include $hdr"
+                    break
+                  fi
+                done
+                if [[ -z "$DG_EXTRA_CFLAGS" ]]; then
+                  DG_EXTRA_CFLAGS="-DacsolverDnHandle_t=void*"
+                fi
+                CFLAGS="${CFLAGS:-} $DG_EXTRA_CFLAGS" CXXFLAGS="${CXXFLAGS:-} $DG_EXTRA_CFLAGS" \
+                  python3 setup.py bdist_wheel > /tmp/deepgemm_build.log 2>&1 || {
+                  cat /tmp/deepgemm_build.log
+                  exit 1
+                }
+                pip install --no-deps --force-reinstall dist/*.whl
+              )
+              rm -rf "$DEEPGEMM_SRC"
+            fi
+            python3 -c "import deep_gemm; print('Using deep_gemm:', getattr(deep_gemm, '__file__', deep_gemm))"
+            # Fall back to --sp-only when deep_gemm in the image lacks MegaMoE comparison entry points.
+            if ! python3 -c "import deep_gemm; assert hasattr(deep_gemm, 'fp4_fp4_mega_moe') and hasattr(deep_gemm, 'fp8_fp4_mega_moe')" 2>/dev/null; then
+              export SP_MOE_CI_EXTRA_TEST_ARGS="--sp-only"
+              echo "MegaMoE comparison ops unavailable in deep_gemm; passing --sp-only for test cases"
+            fi
+
+            # Copy scripts/ and tests/ outside the source tree so tests are guaranteed
+            # to import the installed wheel rather than the uncompiled checkout.
+            TEST_WORKDIR="/workspace/sp_moe_tests"
+            rm -rf "$TEST_WORKDIR"
+            mkdir -p "$TEST_WORKDIR"
+            cp -r /workspace/source/scripts /workspace/source/tests "$TEST_WORKDIR/"
+            cd "$TEST_WORKDIR"
+
+            python3 - <<'PY'
+            from pathlib import Path
+            import torch
+            import sp_moe
+            import sp_moe._C
+
+            pkg_dir = Path(sp_moe.__file__).resolve().parent
+            assert pkg_dir != Path("/workspace/source/sp_moe").resolve(), f"Imported source tree instead of wheel: {pkg_dir}"
+            print(f"Testing installed wheel: sp_moe {sp_moe.__version__} ({pkg_dir}), PPUs={torch.cuda.device_count()}")
+            PY
+
+            CI_SCRIPTS_DIR="$NAS_RESULT_DIR/ci-scripts"
+            SUITE="${{ inputs.suite || 'checkin' }}"
+            case "$SUITE" in
+              checkin) CASELIST="$CI_SCRIPTS_DIR/casecmd.list" ;;
+              full)    CASELIST="$CI_SCRIPTS_DIR/casecmd_full.list" ;;
+              *)       echo "Unsupported suite: $SUITE" >&2; exit 1 ;;
+            esac
+
+            export SP_MOE_NPROC_PER_NODE="${{ inputs.nproc_per_node || '8' }}"
+            export SP_MOE_PYTHON_BIN="$(which python3)"
+            set +e
+            python3 "$CI_SCRIPTS_DIR/pr-sp-moe-ut.py" \
+              --caselist "$CASELIST" \
+              --build-dir "$TEST_WORKDIR" \
+              --output-xml "$TEST_WORKDIR/test-results.xml"
+            TEST_EXIT_CODE=$?
+            set -e
+
+            python3 "$CI_SCRIPTS_DIR/generate-env-info.py" \
+              --docker-image "${{ env.SAIL_IMAGE }}" \
+              --output "$TEST_WORKDIR/env_info.json"
+
+            mkdir -p "$NAS_RESULT_DIR"
+            cp "$TEST_WORKDIR/test-results.xml" "$NAS_RESULT_DIR/" 2>/dev/null || true
+            cp "$TEST_WORKDIR/env_info.json" "$NAS_RESULT_DIR/" 2>/dev/null || true
+            exit "$TEST_EXIT_CODE"
+          cleanup_policy: on_success
+
+      - name: Upload wheel
+        if: ${{ always() && strategy.job-index == 0 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sp-moe-wheel-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.runner }}
+          path: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.runner }}/wheels/*.whl
+          if-no-files-found: warn
+          compression-level: 0
+          overwrite: true
+          retention-days: 14
+
+      - name: Test summary (${{ matrix.runner }})
+        if: ${{ always() && !inputs.fast }}
+        shell: bash
+        run: |
+          NAS_RESULT_DIR="/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.runner }}"
+          XML_FILE="$NAS_RESULT_DIR/test-results.xml"
+          ENV_FILE="$NAS_RESULT_DIR/env_info.json"
+          echo "## Runner: ${{ matrix.runner }} (suite: ${{ inputs.suite || 'checkin' }})" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ ! -f "$XML_FILE" ]]; then
+            echo "JUnit report not found: $XML_FILE" >> "$GITHUB_STEP_SUMMARY"
+            echo "If the build failed, its logs are kept under $NAS_RESULT_DIR/ (build.log / error.log)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          python3 "$NAS_RESULT_DIR/ci-scripts/display-test-summary.py" \
+            "$XML_FILE" --env-info "$ENV_FILE"
