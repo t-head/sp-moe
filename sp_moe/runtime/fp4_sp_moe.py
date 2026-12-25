@@ -228,7 +228,7 @@ class FP4SPSymmBuffer:
                   flush=True)
             if not (dispatch and compute and finalize) or (self._plan.shared_launched and not shared):
                 error = 'missing CU placement for a launched SP MoE role'
-            elif (dispatch | helper) & (compute | finalize | shared):
+            elif (dispatch | helper) & (compute | shared):
                 error = 'SP MoE dispatch and compute partitions overlap'
         self._plan = self._module = None
         self.buffer = self._handle = self.group = self._peers = None

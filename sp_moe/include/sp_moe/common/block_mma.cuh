@@ -58,10 +58,14 @@ __device__ __forceinline__ const T* uniform_address(const T* ptr) {
                                       (uint64_t(isa::first_lane(uint32_t(addr >> 32))) << 32));
 }
 
+template <bool Invalidate = true>
 __device__ __forceinline__ void wait_tile(const uint32_t* ready, uint32_t epoch) {
     while (isa::load_bypass(ready) != epoch)
         isa::pause();
-    isa::acquire_device(ready);
+    if constexpr (Invalidate)
+        isa::acquire_device(ready);
+    else
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
 
 template <int Words>
