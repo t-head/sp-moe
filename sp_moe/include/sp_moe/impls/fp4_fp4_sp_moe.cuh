@@ -1461,6 +1461,7 @@ __global__ void probe_ce_units(uint32_t* mask) {
         const uint32_t u = isa::unit_id();
         if (u < 128)
             atomicOr(mask + u / 32, 1u << (u % 32));
+        isa::pause();
     }
 }
 
@@ -1485,27 +1486,46 @@ inline hggcError_t partition(Partition& out) {
     if (holes > 0 && holes < width) {
         uint32_t* dev_mask = nullptr;
         if (hggcMalloc(&dev_mask, 4 * sizeof(uint32_t)) == hggcSuccess) {
+            uint32_t seen[4] = {};
+            int partial_count = 0;
+            bool probe_ok = true;
             for (unsigned rem = compute_ce; rem; ) {
                 const unsigned bit = rem & -rem;
                 rem ^= bit;
                 if (hggcFuncSetAttribute(reinterpret_cast<const void*>(probe_ce_units),
-                                         hggcFuncAttributeDispatchMask, int(cu | bit)) == hggcSuccess) {
-                    hggcMemset(dev_mask, 0, 4 * sizeof(uint32_t));
-                    probe_ce_units<<<width * 8, 32>>>(dev_mask);
-                    uint32_t host_mask[4] = {};
-                    if (hggcMemcpy(host_mask, dev_mask, sizeof(host_mask), hggcMemcpyDeviceToHost) == hggcSuccess) {
-                        int live = 0;
-                        for (int k = 0; k < 4; ++k)
-                            live += __builtin_popcount(host_mask[k]);
-                        if (live > 0 && live < width) {
-                            hole_ce = bit;
-                            break;
-                        }
-                    }
+                                         hggcFuncAttributeDispatchMask, int(cu | bit)) != hggcSuccess ||
+                    hggcMemset(dev_mask, 0, 4 * sizeof(uint32_t)) != hggcSuccess) {
+                    probe_ok = false;
+                    break;
+                }
+                probe_ce_units<<<width * 16, 32>>>(dev_mask);
+                uint32_t host_mask[4] = {};
+                if (hggcGetLastError() != hggcSuccess ||
+                    hggcMemcpy(host_mask, dev_mask, sizeof(host_mask), hggcMemcpyDeviceToHost) != hggcSuccess) {
+                    probe_ok = false;
+                    break;
+                }
+                int live = 0;
+                for (int k = 0; k < 4; ++k) {
+                    live += __builtin_popcount(host_mask[k]);
+                    seen[k] |= host_mask[k];
+                }
+                if (live == width - holes) {
+                    hole_ce = bit;
+                    ++partial_count;
+                } else if (live != width) {
+                    probe_ok = false;
+                    break;
                 }
             }
-            hggcFree(dev_mask);
+            (void)hggcFree(dev_mask);
+            int unique_total = 0;
+            for (int k = 0; k < 4; ++k)
+                unique_total += __builtin_popcount(seen[k]);
+            if (!probe_ok || partial_count != 1 || unique_total != units)
+                hole_ce = 0;
         }
+        (void)hggcGetLastError();
     }
     // Keep the same masks across tile sizes and asymmetric batches.
     for (int i = 0; i < SP_MOE_DISPATCH_CES; ++i) {
