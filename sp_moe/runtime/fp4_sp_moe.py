@@ -8,7 +8,7 @@ import torch
 import torch.distributed as dist
 
 from .. import _C
-from ..jit_kernels.heuristics.fp4_sp_moe import TILE_HEIGHTS, get_dispatch_ces, get_ring_tokens
+from ..jit_kernels.heuristics.fp4_sp_moe import TILE_HEIGHTS, get_dispatch_ces, get_ring_tokens, use_deep_pipeline
 from ..jit_kernels.impls.fp4_sp_moe import prepare_kernel
 from ..layout.fp4_sp_moe import (
     HEADER_BYTES, LOCAL_RANKS, MAX_RANKS, MAX_RETURN_SLOTS, FP4SPBufferLayout, align, check_weight_dimensions,
@@ -70,7 +70,8 @@ class FP4SPSymmBuffer:
         self.num_shared_experts = num_shared_experts
         self._device = device = torch.device('cuda', torch.cuda.current_device())
         cache = Path(cache_dir or Path.home() / '.cache/sp_moe').expanduser().resolve()
-        self._module = prepare_kernel(layout, intermediate_hidden, self.dispatch_ces, cache)
+        deep_pipeline = use_deep_pipeline(layout, intermediate_hidden, shared_fp8_fp8_ptpc)
+        self._module = prepare_kernel(layout, intermediate_hidden, self.dispatch_ces, cache, deep_pipeline)
         native_header_bytes = self._module.header_bytes
         if align(native_header_bytes, HEADER_BYTES) != layout.header_bytes:
             raise RuntimeError(
@@ -114,7 +115,7 @@ class FP4SPSymmBuffer:
 
         show = int(show_occupancy and self.rank_idx == 0)
         self._plan = _C.FP4SPPlan(self._module, show)
-        self._ring_rows = get_ring_tokens(layout, intermediate_hidden, self._plan.routed_blocks())
+        self._ring_rows = get_ring_tokens(layout, intermediate_hidden, self._plan.routed_blocks(), deep_pipeline)
         self._role_meta = torch.zeros(16 + 2 * layout.local_experts, dtype=torch.int32, device=device)
         self._placement = None
         if int(os.environ.get('SP_MOE_VERIFY_MASK', '0')):
@@ -172,7 +173,8 @@ class FP4SPSymmBuffer:
         # Compact dispatch also indexes received slots. All routes can
         # target one rank, including repeated or skewed expert choices.
         route_index = torch.empty(layout.max_routes, dtype=torch.int64, device=device)
-        route_counts = torch.empty(2 * layout.experts, dtype=torch.int32, device=device)
+        # Compact dispatch uses the first two words as a pack queue, reset at finalize.
+        route_counts = torch.zeros(2 * layout.experts, dtype=torch.int32, device=device)
         self._route_index = (route_index, route_counts)
 
     def _make_streams(self, stream, shared):

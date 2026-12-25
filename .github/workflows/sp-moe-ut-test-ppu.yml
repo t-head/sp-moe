@@ -31,7 +31,7 @@ on:
         description: 't-head/DeepGEMM-for-sail ref to build when deep_gemm is not pre-installed in the image'
         required: false
         type: string
-        default: '52a0952c75ed17cf8dd3c36cb8298333c8da08e3'
+        default: '155623f371625321dfcbed8e838cd0154e4b9ebc'
       fast:
         description: 'Compile only: skip wheel install, functional tests and summary, keep the staged wheel.'
         required: false
@@ -83,7 +83,7 @@ on:
         description: 't-head/DeepGEMM-for-sail ref to build when deep_gemm is not pre-installed in the image'
         required: false
         type: string
-        default: '52a0952c75ed17cf8dd3c36cb8298333c8da08e3'
+        default: '155623f371625321dfcbed8e838cd0154e4b9ebc'
       fast:
         description: 'Compile only: skip wheel install, functional tests and summary, keep the staged wheel.'
         required: false
@@ -312,7 +312,7 @@ jobs:
 
             # Ensure deep_gemm is available for the independent quantized reference in tests/.
             if ! python3 -c "import deep_gemm" 2>/dev/null; then
-              DEEPGEMM_REF="${{ inputs.deepgemm_ref || '52a0952c75ed17cf8dd3c36cb8298333c8da08e3' }}"
+              DEEPGEMM_REF="${{ inputs.deepgemm_ref || '155623f371625321dfcbed8e838cd0154e4b9ebc' }}"
               DEEPGEMM_SRC="/tmp/deep_gemm_src"
               echo "deep_gemm not pre-installed in image; building t-head/DeepGEMM-for-sail @ $DEEPGEMM_REF..."
               rm -rf "$DEEPGEMM_SRC"

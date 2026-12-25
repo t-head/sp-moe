@@ -10,8 +10,8 @@ bash scripts/run_fp4.sh test
 bash scripts/run_fp4_se.sh test
 
 # Full fixed-address A/B readiness checks (graph & eager)
-bash scripts/run.sh readiness --num-tokens 192 --steps 200
-bash scripts/run_se.sh readiness --num-tokens 192 --steps 200
-bash scripts/run_fp4.sh readiness --num-tokens 192 --steps 200
-bash scripts/run_fp4_se.sh readiness --num-tokens 192 --steps 200
-bash scripts/run_fp4_se.sh readiness --num-tokens 192 --mode eager --steps 200
+bash scripts/run.sh readiness --num-tokens 256 --steps 200
+bash scripts/run_se.sh readiness --num-tokens 256 --steps 200
+bash scripts/run_fp4.sh readiness --num-tokens 256 --steps 200
+bash scripts/run_fp4_se.sh readiness --num-tokens 256 --steps 200
+bash scripts/run_fp4_se.sh readiness --num-tokens 256 --mode eager --steps 200

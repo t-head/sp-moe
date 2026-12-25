@@ -17,12 +17,12 @@ import triton
 import triton.language as tl
 from triton.language import core
 
-DEFAULT_TOKENS = (1, 2, 4, 8, 16, 32, 64, 128, 192, 256)
+DEFAULT_TOKENS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 EAGER_REPEATS_PER_VARIANT = 3
 SCALE_SPANS = ((3, 3), (3, 4), (4, 3), (26, 26))
 FLASH41_READINESS_TOKENS = (
     0, 1, 2, 3, 8, 9, 17, 31, 32, 33, 39, 40, 63, 64, 65,
-    71, 72, 73, 95, 96, 97, 128, 139, 140, 159, 160, 161, 191, 192, 193,
+    71, 72, 73, 95, 96, 97, 123, 124, 128, 129, 139, 140, 159, 160, 161, 191, 193,
     220, 221, 255, 256,
 )
 MODEL_PRESETS = {
@@ -210,7 +210,7 @@ class FP8FP8PTPCSharedExpert(_PTPCBuffers):
 
 @cache
 def _shared_quantizer():
-    """Build the serial shared expert quantizer on first use."""
+    """Build the shared expert quantizer on first use."""
     from triton.language.extra.ppu.libdevice import rcp_rn
 
     @triton.jit
@@ -278,19 +278,37 @@ def _shared_quantizer():
     return silu_and_mul_post_per_token_quant_fp8
 
 
-class SerialFP8FP8PTPCSharedExpert(_PTPCBuffers):
-    def bind(self, tokens, inputs, clamp):
+class ParallelPTPCSharedExpert(_PTPCBuffers):
+    """Run PTPC on a side stream alongside the routed MegaMoE step."""
+
+    def __init__(self, deep_gemm, w1, w2, capacity):
+        super().__init__(deep_gemm, w1, w2, capacity)
+        # Graph capture can pick the same pooled stream as the first choice.
+        self.side, self.spare = torch.cuda.Stream(), torch.cuda.Stream()
+
+    def bind(self, routed_step, routed, inputs, clamp, *, out):
+        tokens = routed.size(0)
+        if not tokens:
+            # An empty source rank still participates in routed communication.
+            return routed_step
         swiglu = _shared_quantizer()
         inputs = tuple(tensor[:tokens] for tensor in inputs)
         gate_up, output = self.gate_up[:tokens], self.output[:tokens]
 
-        def launch():
-            self.gemm(inputs, self.w1, gate_up)
-            quantized = swiglu(gate_up, swiglu_limit=clamp)
-            self.gemm(quantized, self.w2, output)
-            return output
+        def parallel_step():
+            caller = torch.cuda.current_stream()
+            side = self.side if self.side != caller else self.spare
+            # Fork before pre-dispatch. Join before both the BF16 sum and the timing event.
+            side.wait_stream(caller)
+            routed_step()
+            with torch.cuda.stream(side):
+                self.gemm(inputs, self.w1, gate_up)
+                quantized = swiglu(gate_up, swiglu_limit=clamp)
+                self.gemm(quantized, self.w2, output)
+            caller.wait_stream(side)
+            torch.add(routed, output, out=out)
 
-        return launch
+        return parallel_step
 
 
 def parse_clamp(value):
@@ -370,18 +388,27 @@ def make_workspace(group, capacity, geometry, *, cases, shared_fp8_fp8_ptpc):
                           num_shared_experts=int(shared_fp8_fp8_ptpc), shared_fp8_fp8_ptpc=shared_fp8_fp8_ptpc)
 
 
-def stage(workspace, packed, scales, ids, weights, shared_inputs):
-    tokens = packed.size(0)
-    workspace.x[:tokens].copy_(packed)
-    workspace.x_sf[:tokens].copy_(scales)
-    workspace.topk_idx[:tokens].copy_(ids)
-    workspace.topk_weights[:tokens].copy_(weights)
+def stage(workspace, x, scales, ids, weights, shared_inputs, *, routed_inputs=None):
+    tokens = x.size(0)
+    if routed_inputs is None:
+        workspace.x[:tokens].copy_(x)
+        workspace.x_sf[:tokens].copy_(scales)
+        route_ids, route_weights = workspace.topk_idx, workspace.topk_weights
+    else:
+        # Graphs capture all three external addresses. Mask the workspace routes
+        # so a launch that ignores either external route tensor fails the check.
+        hidden_states, route_ids, route_weights = routed_inputs
+        hidden_states[:tokens].copy_(x)
+        workspace.topk_idx[:tokens].fill_(-1)
+        workspace.topk_weights[:tokens].zero_()
+    route_ids[:tokens].copy_(ids)
+    route_weights[:tokens].copy_(weights)
     if shared_inputs is not None:
         workspace.shared_x[:tokens].copy_(shared_inputs[0])
         workspace.shared_x_sf[:tokens].copy_(shared_inputs[1])
 
 
-def _ab_input(tokens, rank, ranks, geometry, seed, variant, shared, quantize):
+def _ab_input(tokens, rank, ranks, geometry, seed, variant, shared):
     hidden, _, experts, topk = geometry
     generator = torch.Generator(device='cuda').manual_seed(seed + variant * 1000003 + rank * 7919)
     x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device='cuda', generator=generator)
@@ -393,11 +420,11 @@ def _ab_input(tokens, rank, ranks, geometry, seed, variant, shared, quantize):
     scores = torch.rand((tokens, topk), device='cuda', generator=generator)
     scores += .1 + .05 * variant
     scores /= scores.sum(-1, keepdim=True)
-    return (*quantize(x), ids, scores, quantize_fp8_fp8_ptpc(x) if shared else None)
+    return (x, None, ids, scores, quantize_fp8_fp8_ptpc(x) if shared else None)
 
 
-def _addresses(workspace, output, weights):
-    tensors = [output, workspace.buffer, workspace._peers, workspace._role_meta, workspace._placement,
+def _addresses(workspace, output, weights, *inputs):
+    tensors = [output, *inputs, workspace.buffer, workspace._peers, workspace._role_meta, workspace._placement,
                workspace.x, workspace.x_sf,
                workspace.topk_idx, workspace.topk_weights, workspace.shared_x, workspace.shared_x_sf,
                *workspace._scratch, *workspace._shared_scratch, *workspace._route_index,
@@ -444,11 +471,11 @@ def _ab_matches(workspace, output, expected, slots, shared):
     return _bf16_equal(output, expected), routed_ok, shared_ok
 
 
-def _check_ab_references(group, name, variants, references, workspace, launch, output, scratch):
+def _check_ab_references(group, name, variants, references, workspace, launch, output, scratch, *, routed_inputs=None):
     stable = True
     for inputs, reference in zip(variants, references, strict=True):
         for _ in range(EAGER_REPEATS_PER_VARIANT):
-            stage(workspace, *inputs)
+            stage(workspace, *inputs, routed_inputs=routed_inputs)
             _poison_outputs(output, *scratch)
             launch()
             stable &= all(_ab_matches(workspace, output, *reference))
@@ -479,38 +506,28 @@ def _mega_routes_match(mega, ids, weights):
             torch.equal(mega.topk_weights[:tokens], weights.masked_fill(ids < 0, 0.)))
 
 
-def _prepare_mega(actual, hidden_states, ids, weights, mega, mega_weights, clamp, group, *,
-                  cases, packed, scales, serial_shared, shared_inputs):
+def _prepare_mega(actual, hidden_states, ids, weights, mega, mega_weights, clamp, *,
+                  cases, baseline_shared, shared_inputs):
     import deep_gemm
 
     tokens = actual.size(0)
     mega_output = torch.empty_like(actual, memory_format=torch.contiguous_format)
-    deep_gemm.mega_moe_pre_dispatch(hidden_states[:tokens], ids[:tokens], weights[:tokens],
-                                   mega.x, mega.x_sf, mega.topk_idx, mega.topk_weights,
-                                   num_tokens=tokens, **cases.MEGA_OPTIONS)
-    same = (cases.activation_matches(mega, packed[:tokens], scales[:tokens]) and
-            _mega_routes_match(mega, ids[:tokens], weights[:tokens]))
-    match = torch.tensor(int(same), dtype=torch.int32, device='cpu')
-    dist.all_reduce(match, op=dist.ReduceOp.MIN, group=group)
-    if not match.item():
-        raise AssertionError(f'{cases.PRECISION} activation, scale, route ID or weight differs from MegaMoE pre_dispatch')
+
     decode_mega = cases.mega_decode(deep_gemm)
 
-    fused = serial_shared is not None
-    mega_routed = torch.empty_like(mega_output) if fused else mega_output
-    scratch = ()
-    if fused:
-        serial_step = serial_shared.bind(tokens, shared_inputs, clamp)
-        serial = serial_shared.output[:tokens]
-        scratch = (mega_routed, serial_shared.gate_up[:tokens], serial)
+    # Preserve both summands. BF16 rounding can mask a wrong component.
+    mega_routed = torch.empty_like(mega_output) if baseline_shared is not None else mega_output
 
     def run_mega():
-        decode_mega(mega_output, *mega_weights, mega, activation_clamp=clamp)
-        if fused and tokens:
-            # Preserve both summands. BF16 rounding can mask a wrong component.
-            mega_routed.copy_(mega_output)
-            mega_output.add_(serial_step())
+        deep_gemm.mega_moe_pre_dispatch(hidden_states[:tokens], ids[:tokens], weights[:tokens],
+                                        mega.x, mega.x_sf, mega.topk_idx, mega.topk_weights,
+                                        num_tokens=tokens, **cases.MEGA_OPTIONS)
+        decode_mega(mega_routed, *mega_weights, mega, activation_clamp=clamp)
 
+    scratch = ()
+    if baseline_shared is not None:
+        run_mega = baseline_shared.bind(run_mega, mega_routed, shared_inputs, clamp, out=mega_output)
+        scratch = (mega_routed, baseline_shared.gate_up[:tokens], baseline_shared.output[:tokens])
     return run_mega, (mega_output, *scratch)
 
 
@@ -625,8 +642,38 @@ def _check_decode_errors(decode, y, weights, workspace, stats):
     oversized = y.new_empty((workspace.num_max_tokens_per_rank + 1, y.size(1)))
     scale_group = torch.tensor(32, device=y.device)
     clamp = torch.tensor(10., device=y.device)
+    # Use one row even if the first case is empty on this rank.
+    h, k = y.size(1), workspace.topk_idx.size(1)
+    output = y.new_empty((1, h))
+    ids, scores = workspace.topk_idx[:1], workspace.topk_weights[:1]
+    x_off, sf_off, ids_off = workspace._offsets[:3]
+    tail = x_off + workspace.x[:1].nbytes - 8
+
+    def row(offset, dtype, width):
+        return workspace.buffer[offset:offset + width * dtype.itemsize].view(dtype).view(1, width)
+
+    aliases = (
+        (output, (row(x_off, y.dtype, h), ids, scores)),
+        (output, (output, row(tail, ids.dtype, k), scores)),
+        (output, (output, ids, row(sf_off, scores.dtype, k))),
+        (output, (output, output.view(ids.dtype)[:, :k], scores)),
+        (output, (output, ids, output.view(scores.dtype)[:, :k])),
+        (row(ids_off, y.dtype, h), None),
+    )
     with torch.cuda.graph(torch.cuda.CUDAGraph()):
         y.zero_()
+        for dest, inputs in aliases:
+            try:
+                decode(dest, *weights, workspace, routed_inputs=inputs)
+            except ValueError as exc:
+                if 'overlap' not in str(exc):
+                    raise
+            else:
+                raise AssertionError('Decode accepted overlapping storage')
+        if workspace.num_max_tokens_per_rank >= 2:
+            # Adjacent views of the same storage are legal. Capture only.
+            adjacent = row(tail + 8, ids.dtype, k)
+            decode(output, *weights, workspace, routed_inputs=(output, adjacent, scores))
         for kwargs in (dict(y=torch._neg_view(y)), dict(cumulative_local_expert_recv_stats=torch._neg_view(stats)),
                        dict(y=oversized), dict(activation_clamp=clamp), dict(activation_clamp=1e39),
                        dict(recipe=(1, 1)), dict(recipe=(1, 1, scale_group))):
@@ -641,11 +688,13 @@ def _check_decode_errors(decode, y, weights, workspace, stats):
                 raise AssertionError(f'Decode accepted invalid {name}')
 
 
-def _sp_scratch(workspace, tokens):
+def _sp_scratch(workspace, tokens, *, prepacked=False):
     # Even a rank with no local tokens can receive a full ring. Cover both
     # routed activation/scale pairs, leaving descriptors and counters alone.
     x, sf, _, _, mid, mid_sf = workspace._scratch
-    return (x, sf, mid, mid_sf, workspace._returns[:tokens], *(t[:tokens] for t in workspace._shared_scratch))
+    # Poison every destination on every launch, including zero-token ranks.
+    packed = () if prepacked else (workspace.x.view(torch.uint8), workspace.x_sf.view(torch.uint8))
+    return (*packed, x, sf, mid, mid_sf, workspace._returns[:tokens], *(t[:tokens] for t in workspace._shared_scratch))
 
 
 def _poison_outputs(*outputs):
@@ -715,8 +764,13 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
             and ranks in (8, 16) and args.capacity >= 16):
         wrap_case = len(vectors)
         vectors.append((16,) + (max(args.tokens),) * (ranks - 1))
-    cases_per_round = len(vectors)
-    vectors *= args.replays
+    plan = [(i, False) for i in range(len(vectors))]
+    if suite:
+        # Repeat a live boundary case with prepacked input on the same workspace.
+        for i, (category, counts) in enumerate(args.cases):
+            if category == 'boundary' and any(counts):
+                plan.insert(i + 1, (i, True))
+                break
     if any(t < 0 or t > args.capacity for vector in vectors for t in vector):
         raise ValueError('every token count must fit capacity')
     geometry = geometry or MODEL_PRESETS[args.model]
@@ -754,16 +808,15 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
     ref = cases.ReferenceMoE(deep_gemm, *routed[0], *routed[1], rank, ranks)
     shared_ref = (FP8FP8PTPCSharedExpert(deep_gemm, *shared_fp8_fp8_ptpc_weights, args.capacity)
                   if shared_fp8_fp8_ptpc else None)
-    mega = serial = None
+    mega = baseline_shared = None
     if args.compare_mega:
         if shared_fp8_fp8_ptpc:
-            serial = SerialFP8FP8PTPCSharedExpert(deep_gemm, *shared_fp8_fp8_ptpc_weights, args.capacity)
+            baseline_shared = ParallelPTPCSharedExpert(deep_gemm, *shared_fp8_fp8_ptpc_weights, args.capacity)
         mega = deep_gemm.get_symm_buffer_for_mega_moe(group, num_experts, args.capacity, topk, hidden, intermediate,
                                                      **cases.MEGA_OPTIONS)
         mega_weights = cases.mega_transform(deep_gemm)(*routed)
         # Both paths ignore invalid routes. MegaMoE uses -1 for masked slots.
         mega_ids = ids.masked_fill((ids < 0) | (ids >= num_experts), -1)
-        mega_inputs = (x, mega_ids)
     packed_routed_weights = transform(*routed)
     if scale_spans is not None:
         for layer, (pair, span) in enumerate(zip(packed_routed_weights, scale_spans), 1):
@@ -773,7 +826,8 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                             if shared_fp8_fp8_ptpc else (None, None))
     workspace = make_workspace(group, args.capacity, geometry, cases=cases,
                                shared_fp8_fp8_ptpc=shared_fp8_fp8_ptpc)
-    inputs = (packed, scales, ids, weights, shared_inputs)
+    external = tuple(torch.empty_like(t) for t in (x, ids, weights))
+    inputs = (x, packed, scales, ids, weights, shared_inputs)
     alternate = None
     if args.replays > 1:
         flipped_shared = None
@@ -781,10 +835,10 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
             fp8, sf = shared_inputs
             flipped_shared = fp8.view(torch.uint8).flip(0).view(torch.float8_e4m3fn), sf.flip(0)
         alternate_ids = ids if expert_rows is not None else ids.flip(0)
-        alternate = (packed.view(torch.uint8).flip(0).view(packed.dtype), scales.flip(0),
+        alternate = (x.flip(0), packed.view(torch.uint8).flip(0).view(packed.dtype), scales.flip(0),
                      alternate_ids, weights.flip(0), flipped_shared)
         if mega is not None:
-            mega_alternate = (x.flip(0), alternate_ids if expert_rows is not None else mega_ids.flip(0))
+            mega_alternate = alternate_ids if expert_rows is not None else mega_ids.flip(0)
 
     out_storage = torch.empty(x.numel() + 2, dtype=x.dtype, device=x.device)
     # Keep the final destination poisoned without inserting work between graph calls.
@@ -793,26 +847,30 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
     graphs = {}
     try:
         results = []
-        for index, counts in enumerate(vectors):
-            case_index = index % cases_per_round
-            if case_index == 0:
-                use_alternate = index // cases_per_round % 2
-                packed, scales, ids, weights, shared_inputs = alternate if use_alternate else inputs
+        for index, (case_index, prepacked) in enumerate(plan * args.replays):
+            counts = vectors[case_index]
+            if index % len(plan) == 0:
+                use_alternate = index // len(plan) % 2
+                x, packed, scales, ids, weights, shared_inputs = alternate if use_alternate else inputs
                 if mega is not None:
-                    mega_x, mega_topk = mega_alternate if use_alternate else mega_inputs
-                stage(workspace, packed, scales, ids, weights, shared_inputs)
+                    mega_topk = mega_alternate if use_alternate else mega_ids
             if case_index == wrap_case:
                 # Only the routing changes. Preserve masked slots and the next replay's inputs.
                 local_ids = torch.arange(topk, device=ids.device)
                 ids = torch.where((ids >= 0) & (ids < num_experts), local_ids, ids)
-                workspace.topk_idx.copy_(ids)
                 if mega is not None:
                     mega_topk = ids.masked_fill((ids < 0) | (ids >= num_experts), -1)
             tokens, bound = counts[rank], max(counts)
+            routed_inputs = None if prepacked else external
+            if prepacked:
+                # A stale BF16 pointer must not reproduce the preceding call.
+                external[0].zero_()
+            stage(workspace, x if routed_inputs else packed, scales, ids, weights,
+                  shared_inputs, routed_inputs=routed_inputs)
             # Exercise both the vector store and an offset contiguous output.
             offset = tokens % 2
             actual = out_storage[offset:offset + tokens * hidden].view(tokens, hidden)
-            scratch = _sp_scratch(workspace, tokens)
+            scratch = _sp_scratch(workspace, tokens, prepacked=prepacked)
             out_storage.fill_(float('nan'))
             expected_stats = stats.clone()
             routed_expected = ref(packed[:bound], scales[:bound], ids[:bound], weights[:bound],
@@ -824,11 +882,11 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
             paired = mega is not None
             if paired:
                 mega_step, mega_buffers = _prepare_mega(
-                    actual, mega_x, mega_topk, weights, mega, mega_weights, args.clamp, group,
-                    cases=cases, packed=packed, scales=scales, serial_shared=serial, shared_inputs=shared_inputs)
+                    actual, x, mega_topk, weights, mega, mega_weights, args.clamp,
+                    cases=cases, baseline_shared=baseline_shared, shared_inputs=shared_inputs)
                 mega_output = mega_buffers[0]
                 if shared_fp8_fp8_ptpc:
-                    _, mega_routed, _, serial_output = mega_buffers
+                    _, mega_routed, _, ptpc_output = mega_buffers
 
             def observe(label):
                 # Invalid slots have no producer. The reference leaves them zero.
@@ -844,6 +902,11 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                 stats_match = (stats == expected_stats).all()
                 metrics.matches['stats'].append(stats_match)
                 valid &= stats_match
+                if routed_inputs:
+                    for dst, src in ((workspace.x, packed), (workspace.x_sf, scales)):
+                        raw = dst.view(torch.uint8)
+                        valid &= (raw[:tokens] == src[:tokens].view(torch.uint8)).all()
+                        valid &= (raw[tokens:] == 0xff).all()
                 if args.debug and not valid:
                     differences = (returns.view(torch.int16) != ref.slots.view(torch.int16)).any(dim=-1)
                     print(f'rank={rank} launch={label} scatter_mismatches={differences.nonzero().tolist()} '
@@ -856,15 +919,19 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                 if shared_fp8_fp8_ptpc:
                     valid &= metrics.compare(mega_routed, routed_expected, 'mega_routed_ref_bitwise',
                                              'mega_routed_ref_max_abs')
-                    valid &= metrics.compare(serial_output, shared_expected, 'ptpc_ref_bitwise',
+                    valid &= metrics.compare(ptpc_output, shared_expected, 'ptpc_ref_bitwise',
                                              'ptpc_ref_max_abs', 'ptpc_ref_cosine')
-                    metrics.compare(shared, serial_output, 'sp_ptpc_bitwise', 'sp_ptpc_max_abs', 'sp_ptpc_cosine')
+                    metrics.compare(shared, ptpc_output, 'sp_ptpc_bitwise', 'sp_ptpc_max_abs', 'sp_ptpc_cosine')
                 metrics.record('mega', mega_output, valid, label)
+
+            routed_args = {}
+            if routed_inputs:
+                routed_args['routed_inputs'] = tuple(t[:tokens] for t in routed_inputs)
 
             def step(y=actual):
                 decode_routed(
                     y, *packed_routed_weights, workspace, stats, activation_clamp=args.clamp,
-                    shared_l1_weights=shared_w1, shared_l2_weights=shared_w2)
+                    shared_l1_weights=shared_w1, shared_l2_weights=shared_w2, **routed_args)
 
             if suite:
                 # Force stream-pool collisions in eager execution and graph capture.
@@ -907,20 +974,31 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                     _poison_outputs(*mega_buffers)
                     mega_step()
                 observe(None)
+            if paired:
+                same = (cases.activation_matches(mega, packed[:tokens], scales[:tokens]) and
+                        _mega_routes_match(mega, mega_topk[:tokens], weights[:tokens]))
+                match = torch.tensor(int(same), dtype=torch.int32, device='cpu')
+                dist.all_reduce(match, op=dist.ReduceOp.MIN, group=group)
+                if not match.item():
+                    raise AssertionError(f'{cases.PRECISION} staged input or route differs from MegaMoE')
             output_guard = (bool(torch.isnan(out_storage[:offset]).all())
                             and bool(torch.isnan(out_storage[offset + actual.numel():]).all()))
             shared_inputs_match = not shared_fp8_fp8_ptpc or (
                 torch.equal(workspace.shared_x.view(torch.uint8), shared_inputs[0].view(torch.uint8))
                 and torch.equal(workspace.shared_x_sf, shared_inputs[1])
             )
-            inputs_match = (torch.equal(workspace.x.view(torch.uint8), packed.view(torch.uint8))
-                            and torch.equal(workspace.x_sf, scales) and torch.equal(workspace.topk_idx, ids)
-                            and torch.equal(workspace.topk_weights, weights) and shared_inputs_match)
+            packed_match = routed_inputs is not None or (
+                torch.equal(workspace.x.view(torch.uint8), packed.view(torch.uint8))
+                and torch.equal(workspace.x_sf, scales))
+            route_ids, route_weights = routed_inputs[1:] if routed_inputs else (workspace.topk_idx, workspace.topk_weights)
+            inputs_match = (packed_match and torch.equal(route_ids, ids) and torch.equal(route_weights, weights)
+                            and (not routed_inputs or torch.equal(routed_inputs[0], x)) and shared_inputs_match)
             result, sp_ok = metrics.finish(group, output_guard and inputs_match)
             counts_ok = torch.tensor([sp_ok, output_guard], dtype=torch.int32, device='cpu')
             dist.all_reduce(counts_ok, op=dist.ReduceOp.SUM, group=group)
             result.update(tokens=counts, sp_rank_passes=int(counts_ok[0]), output_guard=int(counts_ok[1]) == ranks,
                           passed=int(counts_ok[0]) == ranks and result.get('sp_repeat_exact', True))
+            result['input_mode'] = 'prepacked' if prepacked else 'bf16'
             if suite:
                 if scale_spans is not None:
                     result['w1_scale_span'], result['w2_scale_span'] = scale_spans
@@ -931,12 +1009,13 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                 if expert_rows is not None:
                     result.update(routing='expert_rows', expert_rows=expert_rows)
                 category = args.cases[case_index][0] if case_index < len(args.cases) else 'asymmetric'
-                baseline = 'independent' if mega is None else ('mega_moe_ptpc' if serial is not None else 'mega_moe')
+                baseline = 'independent' if mega is None else ('mega_moe_ptpc' if shared_fp8_fp8_ptpc else 'mega_moe')
                 result.update(case_category=category, num_experts=num_experts, baseline=baseline,
                               eager_repeats=args.sp_replays, graph_repeats=args.sp_replays)
             if paired:
                 result['mega_input_exact'] = True
                 if shared_fp8_fp8_ptpc:
+                    result['baseline_shared_execution'] = 'parallel_streams'
                     # Final residuals are diagnostic only. BF16 addition is not invertible.
                     residuals = torch.tensor([
                         _cosine(mega_output.float() - mega_routed.float(), shared_expected),

@@ -4,6 +4,6 @@ wheel==0.48.0
 torch==2.11.0+v0.2.0.ppu2.2.0
 
 # Quantized references and benchmark baselines only.
-deep-gemm==1.1.0.dev373+v1.2.0.ppu2.2.0.g52a0952c
-# Independent W1 and activation references and the serial PTPC benchmark.
+deep-gemm==1.1.0.dev25+v1.2.0.ppu2.2.0.g155623f
+# Independent W1 and activation references and the parallel PTPC benchmark.
 triton==3.7.0+v0.1.0.ppu2.2.0

@@ -12,11 +12,11 @@ See the [accuracy and performance guide](docs/README.md) for reference checks, r
 
 Both operators use MXFP4 routed weights, apply SwiGLU and write BF16 results. The diagrams show how dispatch, routed computation and an optional W8A8 shared expert overlap. The runtime uses `hggcFuncAttributeDispatchMask` to assign dispatch and the main routed computation to disjoint sets of compute engines. In compact configurations, the dispatch partition can pick up pending routed GEMM tiles once dispatch finishes. The shared expert runs on its own stream within the compute partition. After the local streams join, Combine waits for the expert owners selected by each token.
 
-**`fp8_fp4_sp_moe`** runs W4A8 routed experts with one FP32 activation scale per token. It expands MXFP4 weights to E5M2 for E4M3 × E5M2 matrix multiplication. W1 quantizes each complete BF16 SwiGLU row to FP8 for W2. Combine applies the routing weights to the returned rows and accumulates in FP32.
+**`fp8_fp4_sp_moe`** runs W4A8 routed experts with one FP32 activation scale per token. Dispatch can quantize BF16 inputs on the source rank before publishing routes. The routed kernel expands MXFP4 weights to E5M2 for E4M3 × E5M2 matrix multiplication. W1 quantizes each complete BF16 SwiGLU row to FP8 for W2. Combine applies the routing weights to the returned rows and accumulates in FP32.
 
 ![W4A8 dispatch, routed and shared expert computation, and Combine](assets/fp8_fp4_sp_moe.png)
 
-**`fp4_fp4_sp_moe`** runs W4A4 routed experts with one UE8M0 activation scale per 32 values. W1 quantizes FP32 SwiGLU results to MXFP4 in groups of 32. W2 consumes each fragment as it becomes ready. Combine weights the returned BF16 rows and accumulates in FP32.
+**`fp4_fp4_sp_moe`** runs W4A4 routed experts with one UE8M0 activation scale per 32 values. Dispatch can pack BF16 inputs on the source rank before publishing routes. With compact routing, routed compute blocks help pack inputs while waiting for routing metadata. W1 quantizes FP32 SwiGLU results to MXFP4 in groups of 32. W2 consumes each fragment as it becomes ready. Combine weights the returned BF16 rows and accumulates in FP32.
 
 ![W4A4 dispatch, routed and shared expert computation, and Combine](assets/fp4_fp4_sp_moe.png)
 
@@ -132,13 +132,23 @@ sp_moe.fp8_fp4_sp_moe(
 )
 ```
 
-For W4A4 with or without a shared expert, use the corresponding `FP4SPSymmBuffer` interfaces and stage packed MXFP4 activations.
+For either precision, pass `routed_inputs=(hidden_states, topk_idx, topk_weights)` to quantize during dispatch. All three tensors must be contiguous on the workspace device. Use 16-byte-aligned BF16 hidden states of shape `[T, H]`, int64 expert IDs and FP32 weights of shape `[T, topk]`. Dispatch writes the packed activations and scales into `buffer.x` and `buffer.x_sf`. The operator reads the supplied routes directly. Keep the tensors alive until decode completes and across graph replays. None of the three inputs may overlap the active rows of `buffer.x` or `buffer.x_sf`. In both input modes, `y` must not overlap the active route IDs or weights.
+
+```python
+# W4A8 with SPSymmBuffer
+sp_moe.fp8_fp4_sp_moe(y, w1, w2, buffer, routed_inputs=(hidden_states, topk_idx, topk_weights))
+
+# W4A4 with FP4SPSymmBuffer
+sp_moe.fp4_fp4_sp_moe(y, w1, w2, buffer, routed_inputs=(hidden_states, topk_idx, topk_weights))
+```
+
+If the activations are already packed, stage all four routed input views in the table and omit `routed_inputs`. Both paths use the same staged FP8 shared expert inputs and shared weights when SE is enabled.
 
 Allocate workspaces outside graph capture. Serialize staging and decode on ordered streams, warm up before capture and keep all captured tensors alive. After the last use, call `destroy()` on each workspace on all ranks before destroying the process group.
 
 ## Configuration
 
-The [Python JIT](sp_moe/runtime/jit.py) specializes the [device kernels](sp_moe/include/sp_moe) for the routed precision, model dimensions, expert parallelism and partition size. Each process queries `hgcc --version` once on first use and reuses loaded kernels. The disk cache groups kernels by operator, compiler version, flags, generated source and the contents of transitively included `<sp_moe/...>` headers. Each entry contains `kernel.cu` and `kernel.so` under `~/.cache/sp_moe/` by default. Changing the token count or supplying shared expert weights reuses the same compiled JIT module. Each routed GEMM pipeline lives in its precision-specific implementation. Editing one of those headers invalidates only its own JIT entry. Shared instruction and dense FP8 header changes invalidate both. The runtime selects which kernels to launch for each call. Each decode makes one call to the [C++ extension](csrc/python_api.cpp) to validate arguments, assemble launch parameters and submit the kernels.
+The [Python JIT](sp_moe/runtime/jit.py) specializes the [device kernels](sp_moe/include/sp_moe) for the routed precision, model dimensions, expert parallelism and partition size. Each process queries `hgcc --version` once on first use and reuses loaded kernels. The disk cache groups kernels by operator, compiler version, flags, generated source and the contents of transitively included `<sp_moe/...>` headers. Each entry contains `kernel.cu` and `kernel.so` under `~/.cache/sp_moe/` by default. Calls on the same workspace reuse the compiled module across token counts. Compact W4A4 workspaces with at most eight local experts select a deeper pipeline only when configured without a shared expert. Each routed GEMM pipeline lives in its precision-specific implementation. Editing one of those headers invalidates only its own JIT entry. Shared instruction and dense FP8 header changes invalidate both. The runtime selects which kernels to launch for each call. Each decode makes one call to the [C++ extension](csrc/python_api.cpp) to validate arguments, assemble launch parameters and submit the kernels.
 
 Restart the process after editing SP MoE headers. If external headers or the toolchain change without a change in the reported compiler version, restart with a fresh `cache_dir` or clear the affected cache entries first.
 
@@ -146,7 +156,7 @@ Restart the process after editing SP MoE headers. If external headers or the too
 | --- | --- | --- |
 | `SP_MOE_USE_LOCAL_VERSION` | `1` | Include the SDK version and local revision in the wheel version. Use `0` for the public version. |
 | `SP_MOE_HGCC` | SDK `bin/hgcc`, then `PATH` | Select the Sail compiler. The SDK root defaults to `PPU_SDK`, then `PPU_HOME`, then `/usr/local/PPU_SDK`. |
-| `SP_MOE_DISPATCH_CES` | `1` for compact configurations, `2` otherwise | Override the number of compute engines reserved for dispatch before workspace allocation. |
+| `SP_MOE_DISPATCH_CES` | W4A8 uses `2` or `3`. W4A4 uses `1` for compact dispatch and `2` otherwise. | Override the number of compute engines reserved for dispatch before workspace allocation. |
 | `SP_MOE_SHOW_OCCUPANCY` | `0` | Print the partition masks and minimum CU counts at setup on rank zero. Each host submission reports the routed, shared and helper grid sizes and the helper budget. For W4A8 with a shared expert, compact dispatch and more than 32 local experts, the budget also uses the CU IDs sampled during SiLU initialization. |
 | `SP_MOE_VERIFY_MASK` | `0` | Check compute unit placement at teardown and report whether any live transfer observed a completed W1 tile before publishing readiness. |
 

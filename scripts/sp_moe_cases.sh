@@ -3,11 +3,9 @@
 
 build_boundary_csv() {
     # Sample each center and its neighbors, excluding the default sweep.
-    local world_size=$1
-    local centers=("${DECODE_TOKENS_PER_RANK[@]}" 96)
-    # DSV4.1-Flash EP32 switches from M96 to M128 above 80 rows per expert.
-    if (( world_size == 32 )); then centers+=(160); fi
-    local -A normal=() selected=()
+    local centers=("${DECODE_TOKENS_PER_RANK[@]}" 48 80 96 124 160 176 240)
+    # Keep the two sides of the shared-tile transition in the boundary suite.
+    local -A normal=() selected=([191]=1 [193]=1)
     local center delta value
     for value in "${DECODE_TOKENS_PER_RANK[@]}"; do normal[$value]=1; done
     for center in "${centers[@]}"; do
@@ -142,13 +140,6 @@ run_sp_moe() {
         [[ $# == 1 && $1 =~ ^[1-9][0-9]*$ ]] || return 2
         world_size=$1
     fi
-    if [[ $operator == sp_moe || $operator == sp_moe_se ]]; then
-        if (( world_size != 8 && world_size != 16 )); then
-            echo 'W4A8 tests require EP8 or EP16' >&2
-            return 2
-        fi
-    fi
-
     # Reject a different model before creating a distributed rendezvous.
     local -a options=("$@")
     local i model
@@ -165,10 +156,10 @@ run_sp_moe() {
     done
 
     if [[ $stage == test || $stage == --print-case-plan ]]; then
-        local DECODE_TOKENS_PER_RANK=(1 2 4 8 16 32 64 128 192 256)
+        local DECODE_TOKENS_PER_RANK=(1 2 4 8 16 32 64 128 256)
         local DECODE_MAX_TOKENS_PER_RANK=${DECODE_TOKENS_PER_RANK[-1]}
         local REPLY boundary_csv
-        build_boundary_csv "$world_size"
+        build_boundary_csv
         boundary_csv=$REPLY
         build_asym_vectors "$world_size" "$boundary_csv"
         local plan=("$(IFS=,; echo "${DECODE_TOKENS_PER_RANK[*]}")" "$boundary_csv" "$REPLY")
