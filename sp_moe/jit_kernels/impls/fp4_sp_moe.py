@@ -45,6 +45,7 @@ def prepare_kernel(layout, intermediate, dispatch_ces, cache_dir, deep_pipeline)
         f'-DSP_MOE_INTERMEDIATE={intermediate}',
         f'-DSP_MOE_EXPERTS={layout.experts}',
         f'-DSP_MOE_TOPK={layout.topk}',
+        f'-DSP_MOE_RANKS={layout.ranks}',
         f'-DSP_MOE_MAX_RANKS={max(LOCAL_RANKS, layout.ranks)}',
         f'-DSP_MOE_DISPATCH_CES={dispatch_ces}',
         f'-DSP_MOE_DEEP_PIPELINE={int(deep_pipeline)}',

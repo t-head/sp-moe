@@ -11,11 +11,21 @@ from .common import (
 )
 
 
-def _routing_cases(variants, rank, ranks, geometry, tokens):
-    yield 'rank_zero', variants, None
+def _routing_cases(variants, rank, ranks, geometry, tokens, dispatch_ces):
     experts, topk = geometry[2:]
     local = experts // ranks
     routes = tokens * topk
+    # Expected slot heights for the fixed-address DSV4.1-Flash cases.
+    # Rank zero receives every route and can wrap the ring several times.
+    height = None
+    if (experts, topk) == (384, 6):
+        height = {
+            (8, 128): 32, (8, 256): 48, (16, 128): 48, (16, 256): 96,
+            (32, 128): 96, (32, 256): 192, (64, 64): 96, (64, 256): 96,
+        }.get((ranks, tokens))
+        if (ranks, tokens) == (64, 128) and dispatch_ces == 1:
+            height = 192
+    yield 'rank_zero', variants, height
     if ranks == 64 and routes <= 16:
         # Exercise both publisher warps, including a spill for each destination.
         across = [(x, sf, ids + ((rank + 32) % ranks) * local, weights, dense)
@@ -37,7 +47,7 @@ def _routing_cases(variants, rank, ranks, geometry, tokens):
                     counts = slot.new_tensor([1, 15, 31, 32, 33, peak + v])
                     ids = (peer + (row >= counts)) * local + slot
                 inputs.append((x, None, ids.contiguous(), weights, dense))
-            yield f'm192_peak_{peak}', inputs, None
+            yield f'm192_peak_{peak}', inputs, 192
     if (ranks, tokens) in ((32, 128), (64, 64)) and (experts, topk) == (384, 6):
         # Each expert fits one M96 tile.
         height = 96
@@ -49,6 +59,10 @@ def _routing_cases(variants, rank, ranks, geometry, tokens):
             edges_a = [1, 16, 17, 32, 33, 96, 96, 96, 96, 96, 96, 93]
             edges_b = [47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 1]
         cases = [('m96_even', (even, even)), ('m96_edges', (edges_a, edges_b))]
+    elif ranks == 64 and height == 192:
+        # Alternate six single-slot experts with a spill across the M192 boundary.
+        # Straddle both W2 split points while keeping 768 routes on every owner.
+        cases = [('m192_split_spill', ([65, 127, 128, 129, 159, 160], [63, 64, 96, 161, 191, 193]))]
     elif ranks in (8, 16, 32, 64) and (experts, topk) == (384, 6) and routes in (24 * local, 32 * local):
         # Stay within the ring. Alternate full 16-row stripes with partial
         # and empty ones, including an expert spilling into a second tile.
@@ -63,30 +77,48 @@ def _routing_cases(variants, rank, ranks, geometry, tokens):
 
     j = torch.arange(routes, device='cuda').view(tokens, topk) + rank * routes
     for name, counts in cases:
-        inputs, expected = [], []
+        inputs = []
         for v, (x, _, _, weights, dense) in enumerate(variants):
             # Each block of EP consecutive slots visits every owner once.
             # The six slots of a token are distinct. Rotate owners in B.
             expert = torch.tensor([e for e, n in enumerate(counts[v]) for _ in range(n)], device='cuda')
             ids = ((j + 7 * v) % ranks) * local + expert[j // ranks]
             inputs.append((x, None, ids, weights, dense))
-            tiles = sum((n + height - 1) // height for n in counts[v])
-            expected.append((tiles, routes, height))
-        yield name, inputs, expected
+        yield name, inputs, height
 
 
 def _stripes_ready(workspace, tiles, routes, height):
-    # Every CTA that claims stripes also claims exactly one exit ticket.
     q = workspace._role_meta[:16].cpu().tolist()
     blocks = workspace._placement[21].item()
-    tickets = tiles * (height // 16)
-    # These in-ring M48/M64/M96 cases use N256. Exit claims can advance
-    # either counter past the useful work, and every consumer exits via W2.
-    w1 = tiles * (2 * workspace.intermediate_hidden // 256)
-    w2 = tiles * (workspace.hidden // 256)
-    return (q[2] == tiles and q[7] == routes and blocks > 0 and q[14] == tickets + blocks
-            and q[8] >= w1 and q[15] > w2
-            and workspace._tile_ready[:tiles].tolist() == [height] * tiles)
+    if q[2] != tiles or q[7] != routes or blocks <= 0:
+        return False
+    if not tiles:
+        # Empty owners leave the previous launch's slots untouched.
+        return q[8] == q[9] == q[15] == 0
+    ring = workspace._ring_rows // height
+    reuse = tiles > ring
+    # On wrap each warp claims individual rows and one exit ticket. Otherwise
+    # a CTA claims a stripe group (two M16 stripes for M192) and one exit.
+    groups = 6 if height == 192 else height // 16
+    pulls = routes + blocks * 16 if reuse else tiles * groups + blocks
+    width = 128 if height == 192 else 512 if height == 32 else 256
+    w1 = 2 * workspace.intermediate_hidden // width
+    w2 = workspace.hidden // width
+    if not (q[14] == pulls and q[8] >= tiles * w1 and q[15] > tiles * w2 and q[9] == tiles):
+        return False
+
+    # Each reuse toggles the W1 bits. Pull and retirement counters accumulate.
+    # Placement tracing counts W1 even without reuse. Only reuse retires W2.
+    slots = min(tiles, ring)
+    visits = [1 + (tiles - 1 - slot) // ring for slot in range(slots)]
+    words = (workspace.intermediate_hidden // 64 + 31) // 32
+    mask = [min(32, max(0, w1 - 32 * i)) for i in range(words)]
+    full = [-1 if bits == 32 else (1 << bits) - 1 for bits in mask]
+    return (workspace._tile_ready[:slots].tolist() == [n * height for n in visits]
+            and workspace._retired[:2 * slots].view(-1, 2).tolist()
+            == [[n * w1, n * w2 if reuse else 0] for n in visits]
+            and workspace._finished_first[:slots * words].view(-1, words).tolist()
+            == [full if n % 2 else [0] * words for n in visits])
 
 
 def check_alternating(args, group, shared):
@@ -118,9 +150,14 @@ def check_alternating(args, group, shared):
     results = []
     separations = []
     try:
-        for name, variants, credits in _routing_cases(inputs, rank, ranks, geometry, tokens):
-            references = [_ab_reference(ref, dense_ref, (*cases.quantize(x), *routes), ranks, args.clamp)
-                          for x, _, *routes in variants]
+        for name, variants, height in _routing_cases(inputs, rank, ranks, geometry, tokens, workspace.dispatch_ces):
+            references, credits = [], []
+            for x, _, *routes in variants:
+                references.append(_ab_reference(ref, dense_ref, (*cases.quantize(x), *routes), ranks, args.clamp))
+                if height is not None:
+                    counts = ref.counts.tolist()
+                    tiles = sum((n + height - 1) // height for n in counts)
+                    credits.append((tiles, sum(counts), height))
             # Reference work varies by rank. Finish it before the first
             # distributed launch, without changing the replay loop.
             torch.cuda.synchronize()
@@ -149,14 +186,15 @@ def check_alternating(args, group, shared):
                 finite = bool(torch.isfinite(output).all())
                 # Reduce worst-case evidence. A stale result on any rank fails the entire replay.
                 exact, routed_ok, shared_ok = _ab_matches(workspace, output, *references[v])
-                credits_ok = credits is None or _stripes_ready(workspace, *credits[v])
+                credits_ok = height is None or _stripes_ready(workspace, *credits[v])
                 ok = finite and fixed and exact and routed_ok and shared_ok and credits_ok
                 info = torch.tensor([ok, fixed, finite, -current, previous, routed_ok, shared_ok, credits_ok],
                                     dtype=torch.float64, device='cpu')
                 dist.all_reduce(info, op=dist.ReduceOp.MIN, group=group)
                 results.append(dict(routing=name, step=replay - 1, variant='AB'[v], passed=bool(info[0]),
                                     addresses_unchanged=bool(info[1]), finite=bool(info[2]),
-                                    routed_exact=bool(info[5]), shared_exact=bool(info[6]), credits_ok=bool(info[7]),
+                                    routed_exact=bool(info[5]), shared_exact=bool(info[6]),
+                                    credits_ok=bool(info[7]) if height is not None else None,
                                     current_max_abs=abs(float(info[3])), min_previous_max_abs=float(info[4])))
                 if not info[0]:
                     raise AssertionError(f'Readiness replay {replay} failed: {results[-1]}')
