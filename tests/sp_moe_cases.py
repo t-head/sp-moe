@@ -19,8 +19,8 @@ MEGA_OPTIONS = {'mma_type': 'fp8xfp4'}
 
 
 def validate_world(parser, world):
-    if world not in (8, 16):
-        parser.error('W4A8 tests require EP8 or EP16')
+    if world not in (8, 16, 32, 64):
+        parser.error('W4A8 tests require EP8, EP16, EP32 or EP64')
 
 
 def tile_boundaries(geometry, ranks):
@@ -29,7 +29,7 @@ def tile_boundaries(geometry, ranks):
     if ranks == 16:
         yield True, [(1, rows - 1) + (0,) * (ranks - 2) for rows in (47, 48, 49)], {}
 
-    # Check both sides of the M80 and M96 ranges and the M128/M192 transition.
+    # Cover the wide routed grids and the M48 transition on short queues.
     _, _, experts, topk = geometry
 
     def tokens(rows):
@@ -38,16 +38,21 @@ def tile_boundaries(geometry, ranks):
     def uniform(points):
         return [(t,) * ranks for t in points]
 
-    yield False, uniform(tokens(rows) + delta for rows in (55, 64, 80, 128) for delta in (0, 1)), {}
+    yield False, uniform(tokens(rows) + delta for rows in (32, 55, 64, 96, 128, 240, 256)
+                         for delta in (0, 1) if tokens(rows) + delta != 192), {}
 
     # Vary the live expert rows independently of the outgoing token count.
     # Cover short projections and both sides of the two-slot split on M64 and M80.
     if ranks == 16:
-        points = uniform((tokens(48), tokens(55) + 1))
+        points = uniform((tokens(48) - 1, tokens(55) + 1))
         yield False, points, {'expert_rows': ((16, 17, 48, 49, 64, 65), (80, 81, 96, 97, 128, 129))}
+        # Three and four M80 slots can hold a mix of M80 and M64 projections.
+        yield False, uniform((tokens(64),)), {
+            'expert_rows': ((160, 161, 192, 193, 208, 209), (224, 225, 240, 241, 255, 256))
+        }
 
-    # Force both weight formats independently on the first M80, M96 and M192 grids.
-    formats = uniform(tokens(rows) + 1 for rows in (55, 64, 128))
+    # Check compact and full weights independently on each wide grid.
+    formats = uniform(tokens(rows) + 1 for rows in (55, 64, 96, 128, 256))
     for spans in SCALE_SPANS:
         yield False, formats, {'scale_spans': spans}
 

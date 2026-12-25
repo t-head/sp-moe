@@ -55,26 +55,28 @@ def check_alternating(args, group, shared):
     if (w1[1], w2[1]) != (0.5, 2.0):
         raise AssertionError('Expected opposite W1 and W2 exponent shifts')
     s1, s2 = cases.transform(*dense) if shared else (None, None)
-    variants = [_ab_input(tokens, rank, ranks, geometry, args.seed, v, shared, cases.quantize) for v in range(2)]
+    variants = [_ab_input(tokens, rank, ranks, geometry, args.seed, v, shared) for v in range(2)]
     output = torch.empty((tokens, geometry[0]), dtype=torch.bfloat16, device='cuda')
     workspace = make_workspace(group, args.capacity, geometry, cases=cases,
                                shared_fp8_fp8_ptpc=shared)
     weights = (w1, w2, s1, s2)
-    addresses = _addresses(workspace, output, weights)
+    routed_inputs = tuple(torch.empty_like(t) for t in (output, variants[0][2], variants[0][3]))
+    addresses = _addresses(workspace, output, weights, *routed_inputs)
     scratch = _sp_scratch(workspace, tokens)
     graph = None
 
     def launch(up=w1, down=w2):
         cases.decode(output, up, down, workspace,
-                     activation_clamp=args.clamp, shared_l1_weights=s1, shared_l2_weights=s2)
+                     routed_inputs=routed_inputs, activation_clamp=args.clamp, shared_l1_weights=s1, shared_l2_weights=s2)
 
     results = []
     try:
-        references = [_ab_reference(ref, dense_ref, data, ranks, args.clamp) for data in variants]
+        references = [_ab_reference(ref, dense_ref, (*cases.quantize(x), *routes), ranks, args.clamp)
+                      for x, _, *routes in variants]
         separation = _check_ab_references(
-            group, 'rank_zero', variants, references, workspace, launch, output, scratch)
+            group, 'rank_zero', variants, references, workspace, launch, output, scratch, routed_inputs=routed_inputs)
 
-        stage(workspace, *variants[0])
+        stage(workspace, *variants[0], routed_inputs=routed_inputs)
         torch.cuda.synchronize()
         dist.barrier(group)
         if args.mode == 'graph':
@@ -83,7 +85,7 @@ def check_alternating(args, group, shared):
                 launch()
         for replay in range(args.replays + 1):
             v = replay % 2
-            stage(workspace, *variants[v])
+            stage(workspace, *variants[v], routed_inputs=routed_inputs)
             _poison_outputs(output, *scratch)
             if graph is None:
                 launch()
@@ -91,7 +93,7 @@ def check_alternating(args, group, shared):
                 graph.replay()
             current = _max_abs_error(output, references[v].output)
             previous = _max_abs_error(output, references[1 - v].output)
-            fixed = _addresses(workspace, output, weights) == addresses
+            fixed = _addresses(workspace, output, weights, *routed_inputs) == addresses
             finite = bool(torch.isfinite(output).all())
             # Reduce worst-case evidence. A stale result on any rank fails the entire replay.
             exact, routed_ok, shared_ok = _ab_matches(workspace, output, *references[v])
@@ -107,10 +109,10 @@ def check_alternating(args, group, shared):
                 raise AssertionError(f'Readiness replay {replay} failed: {results[-1]}')
 
         graph = None
-        stage(workspace, *variants[0])
+        stage(workspace, *variants[0], routed_inputs=routed_inputs)
         compact, full = _weight_formats(routed)
         ref = cases.ReferenceMoE(deep_gemm, *routed[0], *routed[1], rank, ranks)
-        expected = ref(*variants[0][:4], [tokens] * ranks, clamp=args.clamp)
+        expected = ref(*cases.quantize(variants[0][0]), *variants[0][2:4], [tokens] * ranks, clamp=args.clamp)
         shared_output = references[0].shared
         if shared:
             expected = expected + shared_output

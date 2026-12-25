@@ -4,11 +4,11 @@
 
 Follow the [installation guide](../README.md#installation) and run the commands below from the repository root. The [DSV4.1-Flash preset](../tests/common.py) defines the MoE layer dimensions, the default routed expert count and top-k. The tests and benchmarks generate synthetic activations, expert weights and routing data without loading a model checkpoint.
 
-The test suite uses [DeepGEMM-for-sail](https://github.com/t-head/DeepGEMM-for-sail) for the quantized reference and MegaMoE baseline. The serial shared expert baseline also uses Sail Triton. Both packages are pinned in [requirements.txt](../requirements.txt) and are optional for inference.
+The test suite uses [DeepGEMM-for-sail](https://github.com/t-head/DeepGEMM-for-sail) for the quantized reference and MegaMoE baseline. The parallel shared expert baseline also uses Sail Triton. Both packages are pinned in [requirements.txt](../requirements.txt) and are optional for inference. The DSV4.1-Flash results use DeepGEMM-for-sail revision `155623f`.
 
 ## Accuracy tests
 
-Run `test` for the full suite or select `--case-category default`, `boundary` or `asymmetric`. The asymmetric suite pairs 0, 1 and 16 local tokens on rank 0 with 192 or 256 tokens on each other rank. For both precisions with and without SE, it also checks 1 versus 248, 255 and 256 tokens in both directions and alternates 192 and 256 tokens across ranks. An explicit `--capacity` filters built-in cases by their largest per-rank token count. Explicit token counts must fit the requested capacity.
+Run `test` for the full suite or select `--case-category default`, `boundary` or `asymmetric`. The asymmetric suite pairs 0, 1 and 16 local tokens on rank 0 with 128 or 256 tokens on each other rank. For both precisions with and without SE, it also checks 1 versus 248, 255 and 256 tokens in both directions and alternates 128 and 256 tokens across ranks. An explicit `--capacity` filters built-in cases by their largest per-rank token count. Explicit token counts must fit the requested capacity.
 
 Both precisions cover compact and full weight packets for W1 and W2, including mixed formats. The `run_se.sh` and `run_fp4_se.sh` runners add a fused W8A8 shared expert (SE) with per-token activation scales and per-channel weight scales (PTPC).
 
@@ -27,14 +27,16 @@ The [W4A8 reference](../tests/sp_moe_cases.py) uses E4M3 × E5M2 with FP32 accum
 
 ```bash
 bash scripts/run_fp4.sh test
-bash scripts/run_fp4.sh readiness --num-tokens 192 --steps 200
+bash scripts/run_fp4.sh readiness --num-tokens 256 --steps 200
 bash scripts/run_fp4_se.sh test
 bash scripts/run_fp4_se.sh test --case-category asymmetric
-bash scripts/run_fp4_se.sh readiness --num-tokens 192 --mode graph --steps 200  # EP8
+bash scripts/run_fp4_se.sh readiness --num-tokens 256 --mode graph --steps 200  # EP8
 bash scripts/run_fp4_se.sh readiness --num-tokens 128 --mode graph --steps 200  # EP16
 ```
 
-The [W4A4 input quantizer](../tests/fp4_sp_moe_cases.py) uses the same BF16 `amax / 6` rule as MegaMoE for each group of 32 values. W4A4 requantizes the FP32 SwiGLU result to MXFP4 using the smallest power of two covering `max(amax, 1e-10) / 6`. The W4A4 boundary suite checks the M128 split with fixed per-expert row counts. On compact shared-expert runs it also reuses a workspace across the first three M128/M192 transitions, including ranks on opposite sides of each threshold.
+W4A4 tests pass BF16 hidden states to [dispatch](../sp_moe/include/sp_moe/impls/fp4_fp4_sp_moe.cuh) and compare the resulting MXFP4 bytes and UE8M0 scales with the [independent input quantizer](../tests/fp4_sp_moe_cases.py). Both use MegaMoE's BF16 `amax / 6` rule for each group of 32 values. W4A4 requantizes the FP32 SwiGLU result to MXFP4 using the smallest power of two covering `max(amax, 1e-10) / 6`. The W4A4 boundary suite checks the M128 split with fixed per-expert row counts. It runs a nonempty case with external BF16 inputs and again with prepacked MXFP4 inputs on the same workspace. The JSON field `input_mode` identifies the path. For both precisions, the BF16 accuracy cases check the packed bytes after each eager call and graph replay, including unchanged sentinels beyond the active rows.
+
+The shared-expert cases exercise ranks on both sides of the routed tile thresholds. With six local experts on EP64, routed tiles at the large end of the sweep use M96 or M128. The shared expert chooses its tile height independently. The non-SE boundary suite includes 123/124 and 128/129 tokens to check both ends of the M96 range near 128.
 
 On EP8 and EP16 the W4A4 shared-expert boundary suite also tests 14 routed experts per rank (112 and 224 total). With one dispatch CE, this configuration exercises the M192 and M256 shared tiles, the transition to three M128 shared tiles, and asymmetric inputs in both directions. The hidden dimensions and top-k stay fixed. The JSON field `num_experts` identifies the total routed expert count. The default boundary suite allocates separate workspaces for larger cases. An explicit `--capacity` skips cases above the limit.
 
@@ -42,7 +44,7 @@ On EP8 and EP16 the W4A4 shared-expert boundary suite also tests 14 routed exper
 
 Both references weight the BF16 W2 returns in top-k order using FP32 fused multiply-add. In eager execution and graph replay, the suite checks each routed return, the optional shared expert output and the final output bit for bit against the independent quantized reference. It checks cumulative expert receive counts after every call.
 
-By default, the suite also compares staged activations, scales, expert IDs and routing weights on active rows with MegaMoE and requires identical final BF16 outputs on every rank. MegaMoE stores masked routes with ID `-1` and weight `0`. For fused SE, the suite checks the MegaMoE routed output, the serial PTPC output and their BF16 sum against the independent reference. Use `test --sp-only` to skip the MegaMoE comparison.
+By default, the suite also compares staged activations, input scales for both precisions, expert IDs and routing weights on active rows with MegaMoE and requires identical final BF16 outputs on every rank. MegaMoE stores masked routes with ID `-1` and weight `0`. For fused SE, the suite checks the MegaMoE routed output, the concurrent PTPC output and their BF16 sum against the independent reference. Use `test --sp-only` to skip the MegaMoE comparison.
 
 In the JSON report, `sp_rank_passes` counts ranks that passed the SP MoE checks. The case verdict `passed` includes the MegaMoE checks when enabled. The report gives the largest absolute error and lowest cosine similarity across comparisons. Cosine similarity is diagnostic only.
 
@@ -50,31 +52,43 @@ In the JSON report, `sp_rank_passes` counts ranks that passed the SP MoE checks.
 
 Use `readiness --num-tokens T` to alternate two inputs at fixed addresses. The test checks the final output, routed returns and any shared expert output bit for bit against their references. Choose a `--clamp` that produces distinct, finite outputs on every rank. The optional `--seed` applies only to this test. Use `--mode eager` to run without graph capture.
 
-Fixed-address W4A4 tests enable placement tracing to record the dispatch grid size, even if `SP_MOE_VERIFY_MASK=0`. With SE, the tests at 192 and 256 tokens on EP8 or 96 and 128 on EP16 also alternate balanced routing with 15/16/17, 31/32/33 and 47/48/49 rows per expert. They check that the M48 ticket count equals the number of stripes plus one exit ticket per launched dispatch CTA, and that every tile has exactly 48 readiness credits.
+Fixed-address tests for both precisions track the BF16 input, route IDs and routing weights alongside the workspace, weights and output. The W4A4 tests enable placement tracing to record the dispatch grid size even if `SP_MOE_VERIFY_MASK=0`. With or without SE, selected inputs alternate even routing and uneven per-expert row counts. These cases verify the stripe count plus one exit ticket per dispatch CTA, the W1 and W2 claim counters and the readiness credits for each tile. The stripe checks cover M48 on EP8/16/32, M64 on EP64 and M96 on EP32/64. On EP32 with 256 tokens, the M192 cases alternate per-expert peaks of 64/65 and 128/129 on even ranks to check gate pairing and the second down-projection range.
 
 Omit `--num-tokens` for variable-length inputs. With `--calls-per-case N`, the test checks the final output and cumulative receive counts after N consecutive calls. For N greater than one, graph mode writes earlier results to a separate buffer so a missing final write cannot reuse them. Use `--debug` for diagnostics in this mode.
 
 ## Benchmarks
 
-The [benchmark driver](../benchmarks/common.py) measures graph replay with staged inputs at 1, 2, 4, 8, 16, 32, 64, 128, 192 and 256 tokens per rank by default. Use `--tokens` to select token counts per rank, `--mode eager` to time eager calls or `--arm sp` to measure SP MoE alone.
+The [benchmark driver](../benchmarks/common.py) measures graph replay at 1, 2, 4, 8, 16, 32, 64, 128 and 256 tokens per rank by default. Use `--num-tokens` to select token counts per rank, `--mode eager` to time eager calls or `--arm sp` to measure SP MoE alone. Workspace capacity defaults to the largest requested token count. Set `--num-max-tokens-per-rank` to keep capacity fixed across separate runs.
+
+The [SP MoE workload](../tests/common.py) samples distinct experts for each token using a fixed seed per rank. Each token count uses a prefix of the same input and route tensors. Use `--skew` to route every token to the first top-k experts.
+
+Both precisions default to `--include-pre-dispatch`, following the [MegaMoE complete-call benchmark](https://github.com/t-head/DeepGEMM-for-sail/blob/main/tests/bench_mega_moe.py). Each implementation starts with the same routed BF16 hidden states, top-k IDs and FP32 routing weights and ends at the final BF16 output. Input conversion, routing, communication, expert computation and combine are timed on every forward. Both sides reuse the same prequantized shared expert inputs when SE is enabled.
 
 ### W4A8
 
-```bash
-bash scripts/run.sh bench --warmup 10 --iters 100 --repeats 30
-bash scripts/run_se.sh bench --warmup 10 --iters 100 --repeats 30
-```
+SP MoE quantizes the BF16 routed input to E4M3 during dispatch, with one FP32 scale per token. The baseline calls `mega_moe_pre_dispatch` before every MegaMoE decode, including graph replays.
 
-For W4A8, `--include-pre-dispatch` adds routed input quantization and staging to both the SP MoE and MegaMoE timings. Shared expert inputs remain staged.
+```bash
+bash scripts/run.sh bench --warmup 10 --iterations 100 --repeats 30
+bash scripts/run_se.sh bench --warmup 10 --iterations 100 --repeats 30
+```
 
 ### W4A4
 
+SP MoE packs BF16 activations into MXFP4 during dispatch. MegaMoE calls `mega_moe_pre_dispatch` before each decode, including graph replays. This counts cross-rank work even on releases that publish routes and scales during input preparation.
+
 ```bash
-bash scripts/run_fp4.sh bench --warmup 10 --iters 100 --repeats 30
-bash scripts/run_fp4_se.sh bench --warmup 10 --iters 100 --repeats 30
+bash scripts/run_fp4.sh bench --warmup 10 --iterations 100 --repeats 30
+bash scripts/run_fp4_se.sh bench --warmup 10 --iterations 100 --repeats 30
 ```
 
-### DSV4.1-Flash accuracy and decode performance on EP8 and EP16
+### Decode-only measurements
+
+Use `--decode-only` to stage routed inputs once outside timing and reuse them for every forward. W4A4 comparisons in this mode require DeepGEMM with [Stage 1 dispatch](https://github.com/t-head/DeepGEMM-for-sail/commit/04afb1180ca45770b0502fbdceca62acefef9883). Earlier releases require cross-rank publication on each call. With those releases, use the default complete-call comparison or `--decode-only --arm sp` to measure SP MoE alone.
+
+### DSV4.1-Flash accuracy and decode performance
+
+The W4A8 and W4A4 results cover EP8, EP16, EP32 and EP64. Each EP has nine decode points measured from BF16 input. The shared expert baseline runs PTPC in parallel with MegaMoE.
 
 | Routed precision | Routed only | With shared expert |
 | --- | --- | --- |
@@ -83,15 +97,21 @@ bash scripts/run_fp4_se.sh bench --warmup 10 --iters 100 --repeats 30
 
 ### Timing and speedup
 
-For each token count and implementation, the commands run 10 untimed warmup steps (`--warmup`) and measure 30 batches (`--repeats`) of 100 decode steps each (`--iters`). The driver divides each batch time by the number of steps, takes the slowest rank for that batch and reports the median across batches.
+In a single distributed run, the driver measures every requested token count for the baseline first, then repeats the same sequence for SP MoE. It keeps the BF16 baseline outputs for bitwise checks, including repeated token counts. The JSON field `measurement_order` identifies the two passes.
 
-The routed baseline runs MegaMoE. For fused SE, the baseline runs MegaMoE followed by two serial W8A8 PTPC projections. A [Sail Triton kernel](../tests/common.py) fuses SwiGLU and FP8 quantization between the projections. The timed step includes the final BF16 addition.
+Each arm runs one setup forward and 10 warmup forwards by default. Graph mode primes the graph once. Before each batch the driver fills the output with NaNs and synchronizes the device before the Gloo barrier. Each batch times 100 complete forwards (`--iterations`) with one pair of device events. JIT compilation, weight transforms, Gloo barriers and bitwise output checks are outside the timed interval.
+
+On multiple nodes, each graph replay starts with one extra untimed forward to absorb differences in launch time across ranks. Both SP MoE and MegaMoE record the start and end events inside the graph, around the remaining forwards. With the defaults, each replay executes 101 forwards and measures the last 100. Single-node graph replay and eager execution use no extra forward. The JSON field `untimed_forwards_per_batch` records this count.
+
+The driver divides each batch duration by the number of timed forwards. Gloo takes the maximum across ranks for each batch using CPU tensors. The driver reports the median, minimum, maximum and samples in microseconds across 30 batches (`--repeats`). Each batch's final output must match the setup output bit for bit. When both arms run, their BF16 results must also match on every rank.
+
+The routed baseline runs MegaMoE. For fused SE, the baseline launches MegaMoE on the calling stream and W8A8 PTPC on a separate stream. The streams fork before the timed routed step, including pre-dispatch when enabled. A [Sail Triton kernel](../tests/common.py) fuses SwiGLU and FP8 quantization between the projections. The calling stream waits for PTPC and adds the two BF16 outputs before timing ends. Both accuracy and benchmark reports mark this baseline with `baseline_shared_execution: parallel_streams`.
 
 Each point's speedup is the baseline median latency divided by the SP MoE median latency. The report field `comparison.mean_of_pointwise_speedups` gives each token count equal weight. The field `comparison.speedup_from_mean_latency` divides the mean baseline latency by the mean SP MoE latency.
 
 ## Test and benchmark configuration
 
-Launch one process per PPU. Select the group size with `SP_MOE_NUM_NODES` and `SP_MOE_NPROC_PER_NODE`. The W4A8 runners accept 8 or 16 ranks. For multi-node runs, all ranks need directly mapped ICN peer memory. Run the same command on each node with the same rendezvous address and port and a distinct zero-based node rank.
+Launch one process per PPU. Select the group size with `SP_MOE_NUM_NODES` and `SP_MOE_NPROC_PER_NODE`. The W4A8 runners accept 8, 16, 32 or 64 ranks. For multi-node runs, all ranks need directly mapped ICN peer memory. Run the same command on each node with the same rendezvous address and port and a distinct zero-based node rank.
 
 All runners accept `--clamp` from zero through the largest finite FP32 value (default 10). Fixed-address readiness requires a value that remains positive after FP32 conversion. Use `--output-json PATH` to write results from rank zero.
 

@@ -39,7 +39,7 @@ def _load_kernel(defines, cache_dir, multi_node):
     return Kernel(path, multi_node)
 
 
-def prepare_kernel(layout, intermediate, dispatch_ces, cache_dir):
+def prepare_kernel(layout, intermediate, dispatch_ces, cache_dir, deep_pipeline):
     defines = (
         f'-DSP_MOE_HIDDEN={layout.hidden}',
         f'-DSP_MOE_INTERMEDIATE={intermediate}',
@@ -47,6 +47,7 @@ def prepare_kernel(layout, intermediate, dispatch_ces, cache_dir):
         f'-DSP_MOE_TOPK={layout.topk}',
         f'-DSP_MOE_MAX_RANKS={max(LOCAL_RANKS, layout.ranks)}',
         f'-DSP_MOE_DISPATCH_CES={dispatch_ces}',
+        f'-DSP_MOE_DEEP_PIPELINE={int(deep_pipeline)}',
     )
     return _load_kernel(defines, cache_dir, layout.ranks > LOCAL_RANKS)
 

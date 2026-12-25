@@ -6,6 +6,8 @@
 #include <sp_moe/common/types.cuh>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -26,7 +28,8 @@ class SPPlan final {
     hggcStream_t side, spare;
     hggcEvent_t start, done;
     at::Device device{c10::kCPU};
-    int hidden = 0, intermediate = 0, experts = 0;
+    const uint8_t* buffer = nullptr;
+    int hidden = 0, intermediate = 0, experts = 0, topk = 0;
     // Retain the actual tensors, never the Python workspace itself.
     std::vector<Tensor> storage;
 
@@ -98,6 +101,41 @@ class SPPlan final {
         if (reinterpret_cast<uintptr_t>(ptr) % alignment)
             throw py::value_error("Tensor must be aligned to " + std::to_string(alignment) + " bytes");
         return static_cast<T*>(ptr);
+    }
+
+    void check_routed_storage(const FP8Launch& p) const {
+        const size_t tokens = p.tokens;
+        if (!tokens)
+            return;
+
+        // All views are contiguous. Only the active rows participate in this call.
+        struct Range {
+            const void* data;
+            size_t bytes;
+
+            bool overlaps(Range other) const {
+                const auto a = reinterpret_cast<uintptr_t>(data);
+                const auto b = reinterpret_cast<uintptr_t>(other.data);
+                return a <= b ? b - a < bytes : a - b < other.bytes;
+            }
+        };
+        const size_t elements = tokens * hidden;
+        const Range ids{p.topk_idx, tokens * topk * sizeof(*p.topk_idx)};
+        const Range weights{p.topk_weights, tokens * topk * sizeof(*p.topk_weights)};
+        const Range output{p.out, elements * sizeof(*p.out)};
+        // Combine still needs the routes when it writes y.
+        if (output.overlaps(ids) || output.overlaps(weights))
+            throw py::value_error("y must not overlap topk_idx or topk_weights");
+
+        if (p.input) {
+            // Dispatch writes one E4M3 byte per value and one FP32 scale per token.
+            const Range x{buffer + p.x_offset, elements};
+            const Range sf{buffer + p.sf_offset, tokens * sizeof(float)};
+            auto overlaps_packed = [&](Range src) { return src.overlaps(x) || src.overlaps(sf); };
+            if (overlaps_packed({p.input, elements * sizeof(*p.input)}) ||
+                overlaps_packed(ids) || overlaps_packed(weights))
+                throw py::value_error("routed_inputs must not overlap buffer.x[:T] or buffer.x_sf[:T]");
+        }
     }
 
     void set_output(FP8Launch& p, py::handle output, py::handle stats, py::handle recipe, py::handle activation,
@@ -192,7 +230,9 @@ public:
 
     void bind(const py::object& w, int observed_dispatch_units) {
         if (!storage.empty()) throw py::value_error("Workspace is already bound");
-        device = w.attr("buffer").cast<Tensor>().device();
+        const auto local = w.attr("buffer").cast<Tensor>();
+        device = local.device();
+        buffer = local.data_ptr<uint8_t>();
         auto& p = params;
         // Helpers only claim dynamic work. Scale each tile's helper grid
         // by its own CTA residency, leaving the main and SE bounds intact.
@@ -210,8 +250,9 @@ public:
         auto offsets = w.attr("_offsets").cast<std::array<int64_t, 6>>();
         p.x_offset = offsets[0];
         p.sf_offset = offsets[1];
-        p.id_offset = offsets[2];
-        p.weight_offset = offsets[3];
+        topk = layout.attr("topk").cast<int>();
+        pin(p.topk_idx, w.attr("topk_idx"));
+        pin(p.topk_weights, w.attr("topk_weights"));
         p.return_offset = offsets[4];
         p.options.routes_offset = offsets[5];
         p.options.ring_rows = w.attr("_ring_rows").cast<int>();
@@ -254,11 +295,21 @@ public:
 
     void decode(py::handle y, py::handle w1, py::handle w2, py::handle stats, py::handle recipe,
                 py::handle activation, py::handle clamp, py::handle fast_math,
-                py::handle up, py::handle down, py::handle shared_recipe, py::handle shared_x, py::handle shared_sf) {
+                py::handle up, py::handle down, py::handle shared_recipe, py::handle shared_x, py::handle shared_sf,
+                py::handle routed_inputs) {
         auto p = params;
         set_output(p, y, stats, recipe, activation, clamp, shared_recipe);
+        if (!routed_inputs.is_none()) {
+            if (!sequence_of_size(routed_inputs, 3))
+                throw py::type_error("Expected routed_inputs=(x, topk_idx, topk_weights)");
+            auto inputs = PySequence_Fast_ITEMS(routed_inputs.ptr());
+            p.input = data<bf16>(tensor(inputs[0]), at::kBFloat16, {p.tokens, hidden}, 16);
+            p.topk_idx = data<int64_t>(tensor(inputs[1]), at::kLong, {p.tokens, topk});
+            p.topk_weights = data<float>(tensor(inputs[2]), at::kFloat, {p.tokens, topk});
+        }
         if (!PyBool_Check(fast_math.ptr())) throw py::type_error("fast_math must be a Python bool");
         p.options.fast_math = fast_math.ptr() == Py_True;
+        check_routed_storage(p);
         p.w1 = routed(w1, experts, 2 * intermediate, hidden, p.options.w1_inv_scale, p.options.w1_compact);
         p.w2 = routed(w2, experts, hidden, intermediate, p.options.w2_inv_scale, p.options.w2_compact);
         set_shared(p, up, down, shared_x, shared_sf);

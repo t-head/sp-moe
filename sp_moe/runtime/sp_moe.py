@@ -115,7 +115,7 @@ class SPSymmBuffer:
         show = int(show_occupancy and self.rank_idx == 0)
         self._plan = _C.SPPlan(self._module, show)
         self._ring_rows = get_ring_tokens(layout, intermediate_hidden, self._plan.routed_blocks())
-        self._role_meta = torch.zeros(16 + 2 * layout.local_experts, dtype=torch.int32, device=device)
+        self._role_meta = torch.zeros(17 + 2 * layout.local_experts, dtype=torch.int32, device=device)
         self._placement = None
         if int(os.environ.get('SP_MOE_VERIFY_MASK', '0')):
             # Four words per role, then a sticky W1 completion observation.
@@ -173,7 +173,8 @@ class SPSymmBuffer:
         # Compact dispatch also indexes received slots. All routes can
         # target one rank, including repeated or skewed expert choices.
         route_index = torch.empty(layout.max_routes, dtype=torch.int64, device=device)
-        route_counts = torch.empty(2 * layout.experts, dtype=torch.int32, device=device)
+        # The compact input packer uses two counters, cleared at finalize.
+        route_counts = torch.zeros(2 * layout.experts, dtype=torch.int32, device=device)
         self._route_index = (route_index, route_counts)
         h, i = self.hidden, self.intermediate_hidden
         ring = self._ring_rows

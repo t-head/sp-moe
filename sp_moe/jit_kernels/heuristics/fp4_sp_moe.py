@@ -8,23 +8,31 @@ from ...layout.fp4_sp_moe import align
 TILE_HEIGHTS = (16, 32, 48, 64, 96, 128, 192)
 
 
+def _compact(layout, intermediate):
+    return (layout.ranks in (8, 16, 32, 64) and layout.local_experts <= 64 and layout.topk <= 8
+            and layout.hidden % 1024 == 0 and intermediate % 256 == 0)
+
+
+def use_deep_pipeline(layout, intermediate, shared):
+    # Extra AIU stages hide latency on short queues but can displace shared-expert CTAs.
+    return not shared and layout.local_experts <= 8 and _compact(layout, intermediate)
+
+
 def get_dispatch_ces(layout, intermediate):
     requested = os.environ.get('SP_MOE_DISPATCH_CES')
     if requested is not None:
         if not 1 <= int(requested) < 18:
             raise ValueError('SP_MOE_DISPATCH_CES must reserve at least one CE for each role')
         return int(requested)
-    compact = (layout.ranks in (8, 16, 32) and layout.local_experts <= 64 and layout.topk <= 8
-               and layout.hidden % 1024 == 0 and intermediate % 256 == 0)
-    return 1 if compact else 2
+    return 1 if _compact(layout, intermediate) else 2
 
 
 def _ceil_div(n, d):
     return (n + d - 1) // d
 
 
-def get_ring_tokens(layout, intermediate, routed_blocks):
-    wide = layout.hidden % 512 == 0 and 2 * intermediate % 512 == 0
+def get_ring_tokens(layout, intermediate, routed_blocks, deep_pipeline):
+    wide = not deep_pipeline and layout.hidden % 512 == 0 and 2 * intermediate % 512 == 0
     widths = (128 if m in (16, 192) else 512 if m == 32 and wide else 256 for m in TILE_HEIGHTS)
     rows = 0
     for m, width, workers in zip(TILE_HEIGHTS, widths, routed_blocks, strict=True):

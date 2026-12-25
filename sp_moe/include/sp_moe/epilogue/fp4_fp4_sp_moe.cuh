@@ -135,7 +135,7 @@ __device__ __forceinline__ void shared_epilogue(const Launch& p, const typename 
 }
 
 // Four lanes share one K32 scale. Quantize the FP32 SwiGLU result directly.
-template <int Rows, int Panels>
+template <int Rows, int Panels, bool FullPanel>
 __device__ __forceinline__ void activate(const Launch& p, const mma::Accumulator (&acc)[Panels][4],
                                          int rows, int base, int panel_base, int column) {
     const int lane = threadIdx.x % 32;
@@ -144,10 +144,16 @@ __device__ __forceinline__ void activate(const Launch& p, const mma::Accumulator
     for (int m = 0; m < Panels; ++m) {
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            const int row = panel_base + 16 * m + half * 8 + lane / 4;
+            // All lanes must participate in the full-mask shuffles below.
+            // Padding stays in this slot. W2 only consumes live rows.
+            // Skip empty groups uniformly when clipping a partial panel.
+            const int first = panel_base + 16 * m + half * 8;
+            if constexpr (!FullPanel) {
+                if (first >= rows)
+                    continue;
+            }
+            const int row = first + lane / 4;
             const int dest = base + row;
-            if (row >= rows)
-                continue;
             float values[8], peak = 0.f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -201,30 +207,41 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
     for (int m = 0; m < Project::MPanels; ++m) {
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const int row = (warp_m * Project::MPanels + m) * TileM + lane / 4 + r * 8;
-            if (row >= live_rows)
-                continue;
-            const auto packed = pack_return_row(acc.block[m], r);
-            auto* lane_values = staging + row * Vectors + warp_n * 8 + (lane % 4) * 2;
-            lane_values[0] = packed.first;
-            lane_values[1] = packed.second;
+            if constexpr (Project::SplitColumns) {
+                // The two packed halves cover the same N32 columns in
+                // different M groups. Scatter only the live rows below.
+                const int row = m * TileM + lane / 4 + r * 8;
+                const auto packed = pack_return_row(acc.block[m], r);
+                auto* dst = staging + row * Vectors + warp_n * 8 + (lane % 4) * 2 + warp_m;
+                dst[0] = packed.first;
+                dst[Project::MPanels * TileM * Vectors] = packed.second;
+            } else {
+                const int row = (warp_m * Project::MPanels + m) * TileM + lane / 4 + r * 8;
+                if (row >= live_rows)
+                    continue;
+                const auto packed = pack_return_row(acc.block[m], r);
+                auto* lane_values = staging + row * Vectors + warp_n * 8 + (lane % 4) * 2;
+                lane_values[0] = packed.first;
+                lane_values[1] = packed.second;
+            }
         }
     }
     __syncthreads();
     constexpr int Batch = 2;
     constexpr int WarpsPerBlock = Project::Threads / 32;
-    // Each warp scatters many rows. Cache one peer pointer per lane
-    // before the row loop to avoid a dependent global load per row.
-    uint64_t addr = 0;
-    if constexpr (CacheReturnPeers)
-        addr = reinterpret_cast<uint64_t>(p.peers[lane % p.ranks]);
+    // Each warp scatters several rows. Keep one peer per lane for each
+    // group of 32 ranks and select the group before broadcasting its address.
+    const uint64_t low = reinterpret_cast<uint64_t>(p.peers[MaxRanks > 32 ? lane : lane % p.ranks]);
+    uint64_t high = 0;
+    if constexpr (MaxRanks > 32) {
+        if (lane + 32 < p.ranks)
+            high = reinterpret_cast<uint64_t>(p.peers[lane + 32]);
+    }
     auto peer_at = [&](int i) {
-        if constexpr (CacheReturnPeers) {
-            const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(addr), i);
-            const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(addr >> 32), i);
-            return reinterpret_cast<uint8_t*>(uint64_t(lo) | (uint64_t(hi) << 32));
-        }
-        return p.peers[i];
+        const uint64_t addr = MaxRanks > 32 && i >= 32 ? high : low;
+        const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(addr), i & 31);
+        const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(addr >> 32), i & 31);
+        return reinterpret_cast<uint8_t*>(uint64_t(lo) | (uint64_t(hi) << 32));
     };
     const int rank = isa::first_lane(p.rank);
     const int scalar_column = isa::first_lane(column);
@@ -344,11 +361,10 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
     const int first_idx = int(blockIdx.x) * WarpsPerBlock + warp;
     if (first_idx >= total_chunks)
         return;
-    const int stride = int(gridDim.x) * WarpsPerBlock;
 
     const auto* local_buf = p.peers[p.rank];
-    const auto* ids = reinterpret_cast<const int64_t*>(local_buf + p.id_offset);
-    const auto* weights = reinterpret_cast<const float*>(local_buf + p.weight_offset);
+    const auto* ids = p.topk_idx;
+    const auto* weights = p.topk_weights;
     const auto* returns_base = reinterpret_cast<const uint4*>(local_buf + p.return_offset);
     const bool has_shared = (p.shared_x != nullptr);
     const bool out_aligned128 = (reinterpret_cast<uintptr_t>(p.out) & 127u) == 0u;
@@ -373,25 +389,19 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         return valid;
     };
 
-    // When one block handles contiguous chunks of a single token, one
-    // warp can acquire its owners on behalf of every warp in the block.
-    // A fast warp may start the next token before its peers read the
-    // current mask. Alternate slots so the next CTA barrier also protects
-    // the previous slot against reuse two iterations later.
-    int phase = 0;
+    // The compact grid assigns one chunk per warp. All warps in a CTA
+    // share a token, so warp zero only needs to publish its mask once.
     auto get_valid = [&](int idx) -> uint32_t {
         if constexpr (OneToken) {
             static_assert(ChunksPerRow % WarpsPerBlock == 0);
-            __shared__ uint32_t masks[2];
-            const int slot = phase;
-            phase ^= 1;
+            __shared__ uint32_t mask;
             if (warp == 0) {
                 const auto valid = route_mask(idx);
                 if (!lane)
-                    masks[slot] = valid;
+                    mask = valid;
             }
             __syncthreads();
-            return masks[slot];
+            return mask;
         } else {
             return route_mask(idx);
         }
@@ -486,10 +496,9 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         }
     };
 
-    uint4 buf[TopK];
-    uint4 s0;
-    #pragma unroll 1
-    for (int cur_idx = first_idx; cur_idx < total_chunks; cur_idx += stride) {
+    auto combine_chunk = [&](int cur_idx) {
+        uint4 buf[TopK];
+        uint4 s0;
         // Routing weights are local. Fetch them before waiting for peer returns.
         float route_weights[TopK];
         #pragma unroll
@@ -499,6 +508,14 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         issue_loads(cur_idx, cur_valid, buf, s0);
         isa::wait_loads();
         reduce_and_store(cur_idx, route_weights, cur_valid, buf, s0);
+    };
+    if constexpr (OneToken) {
+        combine_chunk(first_idx);
+    } else {
+        const int stride = int(gridDim.x) * WarpsPerBlock;
+        #pragma unroll 1
+        for (int idx = first_idx; idx < total_chunks; idx += stride)
+            combine_chunk(idx);
     }
     isa::wait_stores();
 }

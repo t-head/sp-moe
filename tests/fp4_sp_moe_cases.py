@@ -25,7 +25,7 @@ def validate_world(parser, world):
 def tile_boundaries(geometry, ranks, shared):
     hidden, intermediate, experts, topk = geometry
     local = experts // ranks
-    if ranks not in (8, 16, 32) or local > 64:
+    if ranks not in (8, 16, 32, 64) or local > 64:
         return
 
     # Keep adjacent grids in one workspace, including mixed grids across ranks.
@@ -33,7 +33,9 @@ def tile_boundaries(geometry, ranks, shared):
         vectors = []
         for rows in (128, 192, 256):
             last = rows * local // topk
-            vectors.extend([(last,) * ranks, (last + 1,) * ranks, (last, last + 1) * (ranks // 2)])
+            # Straddle 192 without adding it back to the per-rank token sweep.
+            lower = 191 if last == 192 else last
+            vectors.extend([(lower,) * ranks, (last + 1,) * ranks, (lower, last + 1) * (ranks // 2)])
             if rows == 128:
                 vectors.extend([(last,) + (1,) * (ranks - 1), (1,) + (last,) * (ranks - 1)])
         # Exercise three shared tiles with the routed M128 schedule in both directions.
@@ -46,18 +48,30 @@ def tile_boundaries(geometry, ranks, shared):
         # Keep the model dimensions and give each rank 14 routed experts.
         if ranks in (8, 16):
             last = 80 * 14 // topk
-            vectors = [(n,) * ranks for n in (last, last + 1, 192, 193, 248, 255, 256, 257)]
-            vectors.append((192, 256) * (ranks // 2))
+            vectors = [(n,) * ranks for n in (last, last + 1, 191, 193, 248, 255, 256, 257)]
+            vectors.append((191, 256) * (ranks // 2))
             for n in (248, 255, 256):
                 vectors.extend([(n,) + (1,) * (ranks - 1), (1,) + (n,) * (ranks - 1)])
             yield False, vectors, {'geometry': (hidden, intermediate, 14 * ranks, topk)}
 
+    # Exercise the tall W1 slot and both W2 row ranges, including a tail
+    # in the next slot. Also switch between paired and single gate tickets.
+    if 8 < local <= 32:
+        boundary = 127 * local // topk + 1
+        for counts in (
+            ((63, 64, 65, 127, 128, 129), (159, 160, 161, 191, 192, 193)),
+            ((1, 15, 31, 32, 33, 64), (1, 15, 31, 32, 33, 65)),
+        ):
+            yield False, [(boundary,) * ranks], {'expert_rows': counts}
+
     # Force both sides of the M128 split independently of the local token estimate.
     tokens = max(193, 80 * local // topk + 1)
-    if tokens * topk <= 128 * local:
-        yield False, [(tokens,) * ranks], {
-            'expert_rows': ((95, 96, 97, 127, 128, 129), (1, 32, 33, 191, 192, 193)),
-        }
+    if local <= 8 or tokens * topk <= 128 * local:
+        for counts in (
+            ((95, 96, 97, 127, 128, 129), (1, 32, 33, 191, 192, 193)),
+            ((63, 64, 65, 159, 160, 161), (129, 130, 159, 160, 161, 162)),
+        ):
+            yield False, [(tokens,) * ranks], {'expert_rows': counts}
 
 
 def scale_layout_matches(pair, span):
@@ -126,7 +140,7 @@ class ReferenceMoE(GroupedReference):
 
 
 def activation_matches(mega, packed, scales):
-    # Local source scales occupy two UE8M0 bytes per word.
+    # MegaMoE stores two local K32 scale bytes per uint16 word.
     return (torch.equal(mega.x[:len(packed)], packed) and
             torch.equal(mega.x_sf[0, 0, :len(packed)].view(torch.uint8), scales))
 

@@ -8,13 +8,13 @@ namespace sp_moe {
 // publish metadata when the routing tables are ready for this epoch.
 struct Queues {
     uint32_t start, arrived, tiles, metadata, active, peak, shallow, total;
-    uint32_t ticket, ready;
+    uint32_t w1_ticket, w2_ticket, ready;
     // At most two independent shared-expert teams can advance concurrently.
     uint32_t se_gate_done[2], se_quant_done[2];
     uint32_t pull;
     uint32_t short_end;  // One past the last short tile, or the tile count if none.
 };
-static_assert(sizeof(Queues) <= 16 * sizeof(uint32_t));
+static_assert(sizeof(Queues) == 17 * sizeof(uint32_t));
 
 __device__ __forceinline__ Queues& queues(const Launch& p) {
     return *reinterpret_cast<Queues*>(p.role_meta);
@@ -22,24 +22,32 @@ __device__ __forceinline__ Queues& queues(const Launch& p) {
 
 constexpr int CompactRanks = MaxRanks, CompactExperts = Experts / CompactRanks;
 enum class ExpertOrder { Natural, ShortFirst, LongFirst };
-constexpr bool CompactDecode = (MaxRanks == 8 || MaxRanks == 16 || MaxRanks == 32) &&
+constexpr bool CompactDecode = (MaxRanks == 8 || MaxRanks == 16 || MaxRanks == 32 || MaxRanks == 64) &&
     Experts % MaxRanks == 0 && CompactExperts <= 64 && TopK <= 8 &&
     H % 1024 == 0 && I % 256 == 0;
 
 template <int Rows>
 constexpr int dispatch_threads = !CompactDecode ? 512 : 32 * (
-    Rows == 16 ? 8 : Rows == 32 ? 24 : 32);
+    Rows == 16 ? 8 : Rows == 32 ? 24 : Rows == 192 ? 16 : 32);
 
-// When two short projections cover the expert, move the split point
-// without changing the number of slots or the pitch used by W2.
+// Compact routes keep the physical slot pitch. Place full tiles first,
+// then pack the suffix into shorter projections without adding any slots.
 template <int Rows>
-__device__ __forceinline__ int first_tile_rows(int count) {
-    if constexpr (Rows == 64 || Rows == 80 || Rows == 96) {
-        constexpr int short_rows = Rows == 64 ? 48 : 64;
-        if (count > Rows && count <= 2 * short_rows)
-            return short_rows;
+constexpr int short_rows = Rows == 64 ? 48 : (Rows == 80 || Rows == 96) ? 64 : Rows;
+
+template <int Rows>
+__device__ __forceinline__ int short_start(int count) {
+    constexpr int Short = short_rows<Rows>;
+    if constexpr (Rows == 80) {
+        const int tiles = (count + Rows - 1) / Rows;
+        // Each full projection contributes one extra M16 panel.
+        const int extra = max(0, count - tiles * Short);
+        return ((extra + TileM - 1) / TileM) * Rows;
+    } else if constexpr (Short < Rows) {
+        if (count > Rows && count <= 2 * Short)
+            return 0;
     }
-    return Rows;
+    return count;
 }
 
 __host__ __device__ __forceinline__ bool compact_routes_enabled(const Launch& p) {
@@ -60,10 +68,10 @@ template <int Rows>
 constexpr int PullGroups = (Rows == 32 || Rows == 48) ? 2 : Rows == 80 ? 5 : Rows == 96 ? 6 :
                            (Rows == 64 || Rows == 128) ? 4 : 0;
 
-// One ordered ticket stream makes each dependent W1 claim precede its W2
-// claim, including when shared experts occupy part of the compute grid.
+// W1 and W2 use independent counters. The lead counts W1 claims before
+// a worker may switch to W2, whose input still waits for row quantization.
 struct Schedule {
-    int tiles, first, pairs;
+    int tiles, first;
     bool columns_first;
 };
 
@@ -80,7 +88,7 @@ __device__ __forceinline__ Schedule schedule(const Launch& p, const Queues& q, i
     // One tile per active expert fits the natural W1-then-W2 order without ring reuse.
     if constexpr (Height == 16 && Rows > 2 * Height && !OrderExperts) {
         if (peak <= Rows && tiles <= p.options.ring_rows / Rows)
-            return {tiles, tiles * L1, 0, false};
+            return {tiles, tiles * L1, false};
     }
     const int active = int(isa::load_bypass(&q.active));
     const int waves = ceil_div(tiles * L1, workers);
@@ -91,12 +99,13 @@ __device__ __forceinline__ Schedule schedule(const Launch& p, const Queues& q, i
     bool columns_first = false;
     if (tiles <= p.options.ring_rows / Rows) {
         warmup = waves;
+        // Without slot reuse the M80 queue can claim all W1 tiles before W2.
         if (tiles >= 2 && active == 1)
             columns_first = tiles >= 8;
         else if (peak <= 3 * Rows && isa::load_bypass(&q.shallow)) {
             if (tiles - active >= active)
                 warmup -= min(waves - interleave, ceil_div(tiles * excess, workers));
-        } else if (peak >= 2 * Rows) {
+        } else if (peak >= 2 * Rows && Rows != 80) {
             warmup = interleave;
         }
     }
@@ -110,8 +119,12 @@ __device__ __forceinline__ Schedule schedule(const Launch& p, const Queues& q, i
             warmup = min(warmup, max(interleave, 3));
     }
     const int first = warmup == waves ? tiles * L1 : min(tiles * L1, warmup * workers);
-    return {tiles, first, min(tiles * L1 - first, tiles * L2), columns_first};
+    return {tiles, first, columns_first};
 }
+
+template <int Rows>
+constexpr int GridIndex = Rows == 16 ? 0 : Rows == 32 ? 1 : Rows == 48 ? 2 :
+                          Rows == 64 ? 3 : Rows == 80 ? 4 : Rows == 96 ? 5 : Rows == 128 ? 6 : 7;
 
 inline int routed_rows(const Launch& p) {
     const int t = p.tokens;
@@ -121,15 +134,25 @@ inline int routed_rows(const Launch& p) {
         if (p.ranks == CompactRanks) {
             const int rows = (t * TopK + CompactExperts - 1) / CompactExperts;
             // Select the M16 grid for light local work. Received tiles can span multiple panels.
-            if (rows <= 8) return 16;
+            if (rows <= (CompactExperts > 32 ? 16 : 8)) return 16;
             if (rows <= 16) return 32;
             if (rows <= 32) return 48;
-            // Near the M64 boundary many experts need a second weight pass.
-            // A five-panel slot absorbs those rows without another CTA.
-            if (rows < 56) return 64;
-            if (rows <= 64) return 80;
-            if (rows <= 80) return 96;
-            return rows <= 128 ? 128 : 192;
+            // Check if all W1 columns for one tile per local expert fit
+            // in one wave on the M80 grid.
+            // In that case split the rows to keep more CTAs busy.
+            constexpr int gates = CompactExperts * (2 * I / tile_n<80>);
+            const bool short_queue = gates <= p.options.grids.tiles[GridIndex<80>].routed;
+            if (rows <= 64) {
+                if (short_queue) return 48;
+                return rows < 56 ? 64 : 80;
+            }
+            if (rows <= 96) return 96;
+            // Leave one M16 panel of headroom on a pair of M128
+            // tiles. Near that limit pack M64 and M80 projections
+            // together to absorb skew without another weight load.
+            if (rows <= 128) return short_queue ? 48 : 80;
+            if (rows <= 2 * 128 - TileM) return 128;
+            return rows <= 2 * 128 ? 80 : 192;
         }
     }
     // For other geometries, estimate work from routed rows per local expert.

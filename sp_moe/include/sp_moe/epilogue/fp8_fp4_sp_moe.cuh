@@ -257,9 +257,6 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
     const int rank = isa::first_lane(p.rank);
     const int scalar_column = isa::first_lane(column);
     static_assert(Rows <= WarpsPerBlock * 32);
-    auto descriptor_for = [&](int row) {
-        return __shfl_sync(0xffffffffu, desc, row / WarpsPerBlock);
-    };
     // Overwrite AIU buffers only after their last consumer. Stage full
     // panels locally and restrict the peer scatter to live rows below.
     __syncthreads();
@@ -291,38 +288,35 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
         }
         return;
     }
-    auto scatter_row = [&](int destination_rank, int64_t slot, uint4 payload) {
-        auto* destination = peer_at(destination_rank);
-        destination += slot * (H / 8) + scalar_column * Vectors + lane;
-        comm::store_peer(destination, payload, destination_rank == rank);
-    };
+    // Each lane owns one destination row. Resolve its address once so
+    // the return loop needs only a warp broadcast, even across rank groups.
+    const int owner = desc >> ReturnPeerShift;
+    const auto dst = peer_at(owner) + int64_t(desc & ReturnSlotMask) * (H / 8) + scalar_column * Vectors;
+    const uint32_t local = __ballot_sync(0xffffffffu, owner == rank);
     int row = isa::first_lane(warp);
+    auto write = [&](int r, uint4 value) {
+        const int i = r / WarpsPerBlock;
+        auto* ptr = reinterpret_cast<uint4*>(__shfl_sync(0xffffffffu, reinterpret_cast<uint64_t>(dst), i));
+        comm::store_peer(ptr + lane, value, (local >> i) & 1u);
+    };
     for (; row + (Batch - 1) * WarpsPerBlock < live_rows; row += Batch * WarpsPerBlock) {
-        uint32_t descriptors[Batch];
         uint4 payloads[Batch];
         #pragma unroll
-        for (int i = 0; i < Batch; ++i) {
-            const int source_row = row + i * WarpsPerBlock;
-            descriptors[i] = descriptor_for(source_row);
-            payloads[i] = isa::load_bulk_shared(staging + source_row * Vectors + lane);
-        }
+        for (int i = 0; i < Batch; ++i)
+            payloads[i] = isa::load_bulk_shared(staging + (row + i * WarpsPerBlock) * Vectors + lane);
         #pragma unroll
         for (int i = 0; i < Batch; ++i)
-            scatter_row(descriptors[i] >> ReturnPeerShift,
-                        int64_t(descriptors[i] & ReturnSlotMask), payloads[i]);
+            write(row + i * WarpsPerBlock, payloads[i]);
     }
-    for (; row < live_rows; row += WarpsPerBlock) {
-        const uint32_t descriptor = descriptor_for(row);
-        const uint4 payload = isa::load_bulk_shared(staging + row * Vectors + lane);
-        scatter_row(descriptor >> ReturnPeerShift, int64_t(descriptor & ReturnSlotMask), payload);
-    }
+    for (; row < live_rows; row += WarpsPerBlock)
+        write(row, isa::load_bulk_shared(staging + row * Vectors + lane));
 }
 
 // One warp owns a whole token. Routed rows reuse the first I bytes of
 // their BF16 slot. The warp reduction consumes all inputs before any store.
-template <bool Shared>
+template <bool Shared, int Width = I>
 __device__ __forceinline__ void quantize_row(const bf16* input, uint8_t* output, float* sf, bool fast_math = false) {
-    constexpr int Vecs = I / 8;
+    constexpr int Vecs = Width / 8;
     constexpr int Quads = (Vecs + 31) / 32;
     const int lane = threadIdx.x % 32;
     const auto* src = reinterpret_cast<const uint4*>(input);
@@ -385,11 +379,10 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
     const int first_idx = int(blockIdx.x) * WarpsPerBlock + warp;
     if (first_idx >= total_chunks)
         return;
-    const int stride = int(gridDim.x) * WarpsPerBlock;
 
     const auto* local_buf = p.peers[p.rank];
-    const auto* ids = reinterpret_cast<const int64_t*>(local_buf + p.id_offset);
-    const auto* weights = reinterpret_cast<const float*>(local_buf + p.weight_offset);
+    const auto* ids = p.topk_idx;
+    const auto* weights = p.topk_weights;
     const auto* returns_base = reinterpret_cast<const uint4*>(local_buf + p.return_offset);
     const bool has_shared = (p.shared_x != nullptr);
     const bool out_aligned128 = (reinterpret_cast<uintptr_t>(p.out) & 127u) == 0u;
@@ -414,25 +407,19 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         return valid;
     };
 
-    // When one block handles contiguous chunks of a single token, one
-    // warp can acquire its owners on behalf of every warp in the block.
-    // A fast warp may start the next token before its peers read the
-    // current mask. Alternate slots so the next CTA barrier also protects
-    // the previous slot against reuse two iterations later.
-    int phase = 0;
+    // The compact grid assigns one chunk per warp. All warps in a CTA
+    // share a token, so warp zero only needs to publish its mask once.
     auto get_valid = [&](int idx) -> uint32_t {
         if constexpr (OneToken) {
             static_assert(ChunksPerRow % WarpsPerBlock == 0);
-            __shared__ uint32_t masks[2];
-            const int slot = phase;
-            phase ^= 1;
+            __shared__ uint32_t mask;
             if (warp == 0) {
                 const auto valid = route_mask(idx);
                 if (!lane)
-                    masks[slot] = valid;
+                    mask = valid;
             }
             __syncthreads();
-            return masks[slot];
+            return mask;
         } else {
             return route_mask(idx);
         }
@@ -523,10 +510,9 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         }
     };
 
-    uint4 buf[TopK];
-    uint4 s0;
-    #pragma unroll 1
-    for (int cur_idx = first_idx; cur_idx < total_chunks; cur_idx += stride) {
+    auto combine_chunk = [&](int cur_idx) {
+        uint4 buf[TopK];
+        uint4 s0;
         // Routing weights are local. Fetch them before waiting for peer returns.
         float route_weights[TopK];
         #pragma unroll
@@ -542,6 +528,14 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         issue_loads(cur_idx, cur_valid, buf);
         isa::wait_loads();
         reduce_and_store(cur_idx, route_weights, cur_valid, buf, s0);
+    };
+    if constexpr (OneToken) {
+        combine_chunk(first_idx);
+    } else {
+        const int stride = int(gridDim.x) * WarpsPerBlock;
+        #pragma unroll 1
+        for (int idx = first_idx; idx < total_chunks; idx += stride)
+            combine_chunk(idx);
     }
     isa::wait_stores();
 }

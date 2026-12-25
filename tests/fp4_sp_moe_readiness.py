@@ -11,39 +11,65 @@ from .common import (
 )
 
 
-def _routing_cases(variants, rank, ranks, geometry, tokens, shared):
+def _routing_cases(variants, rank, ranks, geometry, tokens):
     yield 'rank_zero', variants, None
     experts, topk = geometry[2:]
     local = experts // ranks
     routes = tokens * topk
-    if (ranks, tokens, experts, topk) == (32, 128, 384, 6):
-        # Each of the 12 experts fits one M96 tile.
+    if ranks == 64 and routes <= 16:
+        # Exercise both publisher warps, including a spill for each destination.
+        across = [(x, sf, ids + ((rank + 32) % ranks) * local, weights, dense)
+                  for x, sf, ids, weights, dense in variants]
+        yield 'across_halves', across, None
+    if (ranks, tokens, experts, topk) == (32, 256, 384, 6):
+        # M192 switches gate pairing at 64 and enables a second W2 range
+        # above 128. Even owners get exact peaks, odd owners take the
+        # remaining routes so every output slot has a producer.
+        peer = (rank + ranks // 2) % ranks
+        row = torch.arange(tokens, device='cuda')[:, None]
+        slot = torch.arange(topk, device='cuda')
+        for peak in (64, 128):
+            inputs = []
+            for v, (x, _, _, weights, dense) in enumerate(variants):
+                if peer % 2:
+                    ids = (peer * local + topk + slot).expand(tokens, -1)
+                else:
+                    counts = slot.new_tensor([1, 15, 31, 32, 33, peak + v])
+                    ids = (peer + (row >= counts)) * local + slot
+                inputs.append((x, None, ids.contiguous(), weights, dense))
+            yield f'm192_peak_{peak}', inputs, None
+    if (ranks, tokens) in ((32, 128), (64, 64)) and (experts, topk) == (384, 6):
+        # Each expert fits one M96 tile.
         height = 96
         even = [64] * local
-        edges_a = [1, 16, 17, 32, 33, 96, 96, 96, 96, 96, 96, 93]
-        edges_b = [47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 1]
+        if local == 6:
+            edges_a = [1, 31, 64, 96, 96, 96]
+            edges_b = [47, 48, 49, 65, 79, 96]
+        else:
+            edges_a = [1, 16, 17, 32, 33, 96, 96, 96, 96, 96, 96, 93]
+            edges_b = [47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 1]
         cases = [('m96_even', (even, even)), ('m96_edges', (edges_a, edges_b))]
-    elif shared and ranks in (8, 16, 32) and (experts, topk) == (384, 6) and routes in (24 * local, 32 * local):
+    elif ranks in (8, 16, 32, 64) and (experts, topk) == (384, 6) and routes in (24 * local, 32 * local):
         # Stay within the ring. Alternate full 16-row stripes with partial
-        # and empty ones, including an expert spilling into a second M48 tile.
-        height = 48
-        edges = [15, 16, 17, 31, 32, 33, 47, 48, 49]
+        # and empty ones, including an expert spilling into a second tile.
+        height = 64 if local == 6 else 48
+        edges = [15, 16, 17, 31, 65] if local == 6 else [15, 16, 17, 31, 32, 33, 47, 48, 49]
         rest = local - len(edges)
         rows, extra = divmod(routes - sum(edges), rest)
         edges.extend(rows + (e < extra) for e in range(rest))
-        cases = [('m48_even_edges', ([routes // local] * local, edges))]
+        cases = [(f'm{height}_even_edges', ([routes // local] * local, edges))]
     else:
         return
 
     j = torch.arange(routes, device='cuda').view(tokens, topk) + rank * routes
     for name, counts in cases:
         inputs, expected = [], []
-        for v, (packed, scales, _, weights, dense) in enumerate(variants):
+        for v, (x, _, _, weights, dense) in enumerate(variants):
             # Each block of EP consecutive slots visits every owner once.
             # The six slots of a token are distinct. Rotate owners in B.
             expert = torch.tensor([e for e, n in enumerate(counts[v]) for _ in range(n)], device='cuda')
             ids = ((j + 7 * v) % ranks) * local + expert[j // ranks]
-            inputs.append((packed, scales, ids, weights, dense))
+            inputs.append((x, None, ids, weights, dense))
             tiles = sum((n + height - 1) // height for n in counts[v])
             expected.append((tiles, routes, height))
         yield name, inputs, expected
@@ -51,10 +77,15 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, shared):
 
 def _stripes_ready(workspace, tiles, routes, height):
     # Every CTA that claims stripes also claims exactly one exit ticket.
-    q = workspace._role_meta[:15].cpu().tolist()
+    q = workspace._role_meta[:16].cpu().tolist()
     blocks = workspace._placement[21].item()
     tickets = tiles * (height // 16)
+    # These in-ring M48/M64/M96 cases use N256. Exit claims can advance
+    # either counter past the useful work, and every consumer exits via W2.
+    w1 = tiles * (2 * workspace.intermediate_hidden // 256)
+    w2 = tiles * (workspace.hidden // 256)
     return (q[2] == tiles and q[7] == routes and blocks > 0 and q[14] == tickets + blocks
+            and q[8] >= w1 and q[15] > w2
             and workspace._tile_ready[:tiles].tolist() == [height] * tiles)
 
 
@@ -69,28 +100,35 @@ def check_alternating(args, group, shared):
     dense_ref = FP8FP8PTPCSharedExpert(deep_gemm, *dense, args.capacity) if shared else None
     w1, w2 = cases.transform(*routed)
     s1, s2 = cases.transform(*dense) if shared else (None, None)
-    inputs = [_ab_input(tokens, rank, ranks, geometry, args.seed, v, shared, cases.quantize) for v in range(2)]
+    inputs = [_ab_input(tokens, rank, ranks, geometry, args.seed, v, shared) for v in range(2)]
     output = torch.empty((tokens, geometry[0]), dtype=torch.bfloat16, device='cuda')
+    routed_inputs = tuple(torch.empty_like(t) for t in (output, inputs[0][2], inputs[0][3]))
     workspace = make_workspace(group, args.capacity, geometry, cases=cases,
                                shared_fp8_fp8_ptpc=shared)
     weights = (w1, w2, s1, s2)
-    addresses = _addresses(workspace, output, weights)
+    addresses = _addresses(workspace, output, weights, *routed_inputs)
     scratch = _sp_scratch(workspace, tokens)
     graph = None
 
     def launch():
         cases.decode(output, w1, w2, workspace,
+                     routed_inputs=routed_inputs,
                      activation_clamp=args.clamp, shared_l1_weights=s1, shared_l2_weights=s2)
 
     results = []
     separations = []
     try:
-        for name, variants, credits in _routing_cases(inputs, rank, ranks, geometry, tokens, shared):
-            references = [_ab_reference(ref, dense_ref, data, ranks, args.clamp) for data in variants]
+        for name, variants, credits in _routing_cases(inputs, rank, ranks, geometry, tokens):
+            references = [_ab_reference(ref, dense_ref, (*cases.quantize(x), *routes), ranks, args.clamp)
+                          for x, _, *routes in variants]
+            # Reference work varies by rank. Finish it before the first
+            # distributed launch, without changing the replay loop.
+            torch.cuda.synchronize()
+            dist.barrier(group)
             separations.append(_check_ab_references(
-                group, name, variants, references, workspace, launch, output, scratch))
+                group, name, variants, references, workspace, launch, output, scratch, routed_inputs=routed_inputs))
 
-            stage(workspace, *variants[0])
+            stage(workspace, *variants[0], routed_inputs=routed_inputs)
             torch.cuda.synchronize()
             dist.barrier(group)
             if args.mode == 'graph' and graph is None:
@@ -99,7 +137,7 @@ def check_alternating(args, group, shared):
                     launch()
             for replay in range(args.replays + 1):
                 v = replay % 2
-                stage(workspace, *variants[v])
+                stage(workspace, *variants[v], routed_inputs=routed_inputs)
                 _poison_outputs(output, *scratch)
                 if graph is None:
                     launch()
@@ -107,7 +145,7 @@ def check_alternating(args, group, shared):
                     graph.replay()
                 current = _max_abs_error(output, references[v].output)
                 previous = _max_abs_error(output, references[1 - v].output)
-                fixed = _addresses(workspace, output, weights) == addresses
+                fixed = _addresses(workspace, output, weights, *routed_inputs) == addresses
                 finite = bool(torch.isfinite(output).all())
                 # Reduce worst-case evidence. A stale result on any rank fails the entire replay.
                 exact, routed_ok, shared_ok = _ab_matches(workspace, output, *references[v])

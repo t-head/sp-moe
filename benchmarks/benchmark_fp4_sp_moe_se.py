@@ -1,4 +1,4 @@
-"""Benchmark fused shared experts against MegaMoE with serial PTPC SE."""
+"""Benchmark W4A4 fused SE against MegaMoE and PTPC SE on parallel streams."""
 from pathlib import Path
 import sys
 

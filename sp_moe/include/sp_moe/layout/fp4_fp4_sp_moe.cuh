@@ -63,7 +63,10 @@ struct FP4Launch {
     uint32_t* finished_first;
     uint32_t* tile_ready;
     uint32_t* role_meta;
-    int64_t x_offset, sf_offset, id_offset, weight_offset, return_offset;
+    const bf16* input;
+    const int64_t* topk_idx;
+    const float* topk_weights;
+    int64_t x_offset, sf_offset, return_offset;
     int rank, ranks, capacity, tokens;
     FP4Options options;
     float clamp;
@@ -108,10 +111,11 @@ constexpr uint64_t FP4Launch::abi() {
     SP_MOE_FIELD(FP4Launch, finished_first);
     SP_MOE_FIELD(FP4Launch, tile_ready);
     SP_MOE_FIELD(FP4Launch, role_meta);
+    SP_MOE_FIELD(FP4Launch, input);
+    SP_MOE_FIELD(FP4Launch, topk_idx);
+    SP_MOE_FIELD(FP4Launch, topk_weights);
     SP_MOE_FIELD(FP4Launch, x_offset);
     SP_MOE_FIELD(FP4Launch, sf_offset);
-    SP_MOE_FIELD(FP4Launch, id_offset);
-    SP_MOE_FIELD(FP4Launch, weight_offset);
     SP_MOE_FIELD(FP4Launch, return_offset);
     SP_MOE_FIELD(FP4Launch, rank);
     SP_MOE_FIELD(FP4Launch, ranks);
@@ -176,8 +180,6 @@ __device__ __forceinline__ uint4* return_row(const Launch& p, int row) {
     const int64_t slot = descriptor & ReturnSlotMask;
     return reinterpret_cast<uint4*>(p.peers[owner] + p.return_offset) + slot * (H / 8);
 }
-
-constexpr bool CacheReturnPeers = MaxRanks <= 32;
 
 // Reserve four words per peer for the 16-byte ICN mapping probe. The
 // W4A4 routing lists occupy their own double-buffered peer region.

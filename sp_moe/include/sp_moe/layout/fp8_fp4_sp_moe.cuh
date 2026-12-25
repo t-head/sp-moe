@@ -13,7 +13,7 @@ constexpr int64_t compact_expert_bytes(int n, int k) {
 }
 
 struct FP8BlockBudget {
-    int routed, shared, helper;
+    int dispatch, routed, shared, helper;
 };
 
 struct FP8GridConfig {
@@ -69,7 +69,10 @@ struct FP8Launch {
     uint32_t* finished_first;
     uint32_t* tile_ready;
     uint32_t* role_meta;
-    int64_t x_offset, sf_offset, id_offset, weight_offset, return_offset;
+    const bf16* input;
+    const int64_t* topk_idx;
+    const float* topk_weights;
+    int64_t x_offset, sf_offset, return_offset;
     int rank, ranks, capacity, tokens;
     FP8Options options;
     float clamp;
@@ -114,10 +117,11 @@ constexpr uint64_t FP8Launch::abi() {
     SP_MOE_FIELD(FP8Launch, finished_first);
     SP_MOE_FIELD(FP8Launch, tile_ready);
     SP_MOE_FIELD(FP8Launch, role_meta);
+    SP_MOE_FIELD(FP8Launch, input);
+    SP_MOE_FIELD(FP8Launch, topk_idx);
+    SP_MOE_FIELD(FP8Launch, topk_weights);
     SP_MOE_FIELD(FP8Launch, x_offset);
     SP_MOE_FIELD(FP8Launch, sf_offset);
-    SP_MOE_FIELD(FP8Launch, id_offset);
-    SP_MOE_FIELD(FP8Launch, weight_offset);
     SP_MOE_FIELD(FP8Launch, return_offset);
     SP_MOE_FIELD(FP8Launch, rank);
     SP_MOE_FIELD(FP8Launch, ranks);
@@ -149,6 +153,7 @@ constexpr uint64_t FP8Launch::abi() {
     SP_MOE_FIELD(FP8GridConfig, compute_units);
     SP_MOE_FIELD(FP8GridConfig, tiles);
     layout.add_type<FP8BlockBudget>();
+    SP_MOE_FIELD(FP8BlockBudget, dispatch);
     SP_MOE_FIELD(FP8BlockBudget, routed);
     SP_MOE_FIELD(FP8BlockBudget, shared);
     SP_MOE_FIELD(FP8BlockBudget, helper);
