@@ -22,7 +22,7 @@ __device__ __forceinline__ void run_shared_tile(const Launch& p, int tile, int c
     auto project = [&](auto* shape) {
         using P = std::remove_pointer_t<decltype(shape)>;
         static_assert(P::Threads == Project::Threads && P::ScratchBytes <= Project::ScratchBytes);
-        const auto acc = P::template run<true, Cycles, !First>(
+        const auto acc = P::template run<true, Cycles, !First, false>(
             a, b, rows, reinterpret_cast<typename P::Stage*>(memory), ready, expected);
         shared_epilogue<First, P>(p, acc, rows, base, task);
     };
@@ -221,8 +221,9 @@ struct RoutePacket {
             prepare_input(p);
             if (!t) {
                 const uint32_t expected = uint32_t(p.tokens) * (H / 256);
-                while (isa::acquire_device(p.route_counts + 1) != expected)
+                while (isa::load_bypass(p.route_counts + 1) != expected)
                     isa::pause();
+                asm volatile("" ::: "memory");
             }
             __syncthreads();
         }
@@ -719,7 +720,7 @@ __device__ __forceinline__ void pull_tiles(const Launch& p, Queues& q, int tiles
 // The row queue credits any padding to the final live row. Both queues
 // release W1 only after the corresponding stores have drained.
 template <int Height, int DispatchThreads = dispatch_threads<Height>, ExpertOrder Order = ExpertOrder::Natural>
-__global__ void dispatch(Launch p, int blocks) {
+__global__ __launch_bounds__(DispatchThreads, DispatchThreads == 512 ? 3 : 1) void dispatch(Launch p, int blocks) {
     constexpr int Rows = slot_rows<Height>;
     constexpr int Groups = DispatchThreads == 512 ? PullGroups<Height> : 0;
     trace_unit(p, 0);
@@ -1022,7 +1023,8 @@ struct TileGeometry {
     // An N512 gate task produces two fragments at once.
     static constexpr int N = tile_n<Rows>;
     // Keep M128 at three stages to preserve routed CTA residency.
-    static constexpr int Stages = N == 512 ? 2 :
+    static constexpr int Stages = N == 512 ? 3 :
+                                  Rows == 96 ? 4 :
                                   (!DeepPipeline || Rows >= 128) ? 3 : Rows == 16 ? 5 : 4;
     // Keep eight warps for M32 with either N256 or N512.
     // M48 and M64 use four warps, one per N64 column stripe.
@@ -1035,9 +1037,12 @@ struct TileGeometry {
     // Its two W2 row ranges each use twice the gate's column width.
     static constexpr bool SplitDown = Rows == 192 && CanOrderExperts;
     static constexpr int DownN = SplitDown ? 2 * N : N;
-    static constexpr int GateSteps = SplitDown ? 2 : 1;
+    static constexpr bool PairA = (Rows == 32 || Rows == 48) && Stages == 3;
+    static constexpr int GateSteps = SplitDown || (PairA && (H / 2 / Chunk) % 2 == 0) ? 2 : 1;
+    static constexpr int DownSteps = !SplitDown && PairA && (I / 2 / Chunk) % 2 == 0 ? 2 : 1;
     using Gate = mma::FP4Project<Rows, N, H / 2, Chunk, Stages, Panels, Rows, false, GateSteps>;
-    using Down = mma::FP4Project<SplitDown ? 128 : Rows, DownN, I / 2, Chunk, Stages, SplitDown ? 4 : Panels>;
+    using Down = mma::FP4Project<SplitDown ? 128 : Rows, DownN, I / 2, Chunk, Stages, SplitDown ? 4 : Panels,
+                                 SplitDown ? 128 : Rows, false, DownSteps>;
     static constexpr int Threads = Gate::Threads;
     static constexpr int Bytes = std::max(Gate::ScratchBytes, Down::ScratchBytes);
 };
@@ -1059,7 +1064,7 @@ struct SharedGeometry {
 // reserving additional CTAs for shared work.
 template <int Rows>
 using SharedPlan = std::conditional_t<Rows == 16, SharedGeometry<32, 128, 2, 4, 1>,
-                   std::conditional_t<Rows == 32, SharedGeometry<128, 128, 2, 2, 1>,
+                   std::conditional_t<Rows == 32, SharedGeometry<128, 256, 4, 3, 2>,
                    std::conditional_t<Rows <= 64, SharedGeometry<128, 128, 4, 3, 1>,
                                       SharedGeometry<128, 256, 4, Rows == 128 ? 4 : 3, 2>>>>;
 
@@ -1087,13 +1092,19 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
     constexpr bool SplitN = !First && N == 256 && G::Down::MWarps == 2 &&
                             (ProjectRows == 128 || (Height == 128 && FewExperts)) &&
                             G::Down::ScratchBytes >= ProjectRows * N * sizeof(bf16);
-    constexpr int ASteps = use_gate_shape ? G::GateSteps : 1;
+    // Acquire whole-tile W1 completion without a CE-L2 wbinv when queues are deep
+    // enough that W2 claims stay behind W1; short expert lists keep StageReady streaming.
+    constexpr bool WaitAll = !First && Height >= 32 &&
+                             !(Height == 48 && CompactExperts < 24) &&
+                             !(FewExperts && Height < 96);
+    constexpr bool Snapshot = !First && !WaitAll;
+    constexpr int ASteps = use_gate_shape ? G::GateSteps : (WaitAll ? G::DownSteps : 1);
     using P = mma::FP4Project<ProjectRows, N, K, G::Chunk, Stages, Panels, Rows, SplitN, ASteps>;
     static_assert(P::Threads == G::Threads && P::ScratchBytes <= G::Bytes);
     // Two activation buffers span four K steps. Unroll four turns of the
     // three weight slots so both buffer indices repeat at the loop boundary.
     constexpr int Cycles = ASteps > 1 ? 4 :
-                           (G::SplitDown && !First) || (Rows == 96 && !DeepPipeline) ||
+                           (G::SplitDown && !First) ||
                            (Rows == 128 && !FewExperts && Panels > 1) ? 2 : 1;
     constexpr int Columns = (First ? 2 * I : H) / N;
     const int warp = threadIdx.x / 32;
@@ -1124,10 +1135,6 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
         }
         __syncthreads();
     }
-    // The tall gate staggers split W2 claims behind W1. Acquire the whole
-    // W1 tile here so both row ranges can use the same unchecked K loop.
-    constexpr bool WaitAll = !First && G::SplitDown && TallRoutedGate;
-    constexpr bool Snapshot = !First && !WaitAll && (Rows != 128 || FewExperts);
     __shared__ uint32_t complete;
     if constexpr (WaitAll || Snapshot) {
         if (!threadIdx.x) {
@@ -1140,14 +1147,15 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
                 if constexpr (WaitAll) {
                     while (isa::load_bypass(ready + word) != (bits & ~flip))
                         isa::pause();
-                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    asm volatile("" ::: "memory");
                 } else {
                     const uint32_t value = isa::load_bypass(ready + word) ^ flip;
                     all &= (value & bits) == bits;
                 }
             }
             if constexpr (Snapshot) {
-                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (all)
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
                 complete = all;
             }
         }
@@ -1160,7 +1168,7 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
         const uint32_t origin = Narrow ? isa::load_bypass(origins + packet / 2 + warp / P::MWarps / 2) : 0u;
         if constexpr (WaitAll || Snapshot) {
             if (WaitAll || complete)
-                return P::template run<false, 1, false, Narrow>(
+                return P::template run<false, (ASteps > 1 ? 4 : 1), false, Narrow>(
                     a, scales, b, tile.rows, reinterpret_cast<typename P::Storage*>(memory),
                     nullptr, 0, origin);
         }
@@ -1200,6 +1208,10 @@ __global__ void shared_kernel(Launch p, int teams, int workers = 0) {
     extern __shared__ __align__(128) uint8_t memory[];
     trace_unit(p, 3);
     auto& q = queues(p);
+    // Invalidate stale CE-L2 lines once at kernel entry so SharedDown and
+    // inline routed refill can wait on bypass flags without mid-flight flushes.
+    if (!threadIdx.x)
+        (void)isa::acquire_device(q.se_quant_done);
     // Each team owns a disjoint, strided set of M tiles and a private
     // gate/quantization barrier. A partial last tile belongs to just one team.
     const int team = int(blockIdx.x) % teams;
@@ -1310,7 +1322,10 @@ __device__ __forceinline__ void compute_queue(const Launch& p, int workers) {
             prepare_input(p);
     }
     if (!threadIdx.x) {
-        wait_for(&q.metadata, next_epoch(p));
+        if constexpr (SkipPack)
+            mma::wait_tile<false>(&q.metadata, next_epoch(p));
+        else
+            wait_for(&q.metadata, next_epoch(p));
         plan = schedule<Height, OrderExperts>(p, q, workers);
     }
     __syncthreads();
@@ -1338,7 +1353,7 @@ __device__ __forceinline__ void compute_queue(const Launch& p, int workers) {
     // Space out W2 claims to keep neighboring W1 columns together. A
     // wrapping queue still alternates every eligible claim to retire slots.
     using Gate = typename TileGeometry<Height>::Gate;
-    constexpr uint32_t down_mask = TileGeometry<Height>::SplitDown ? 3u :
+    constexpr uint32_t down_mask = TileGeometry<Height>::SplitDown || (Height == 48 && CompactExperts >= 24) ? 3u :
                                    Gate::MPanels == 4 && Gate::MWarps > 1 ? (FewExperts ? 7u : 3u) : 1u;
     auto publish = [&](int job) {
         if (!threadIdx.x) {
@@ -1558,9 +1573,8 @@ constexpr int GridIndex = Rows == 16 ? 0 : Rows == 32 ? 1 : Rows == 48 ? 2 :
 constexpr bool CanPairShared = CanOrderExperts && SP_MOE_DISPATCH_CES == 1;
 
 template <int Rows, typename Plan>
-constexpr bool InlineRefill = Rows >= 48 && Rows <= 96 &&
-                              Plan::Threads == TileGeometry<Rows>::Threads &&
-                              Plan::M != PairedShared::M;
+constexpr bool InlineRefill = Rows >= 32 && Rows <= 96 &&
+                              Plan::Threads == TileGeometry<Rows>::Threads;
 
 template <int Rows>
 inline hggcError_t configure(const Partition& part, FP4BlockBudget& budget) {
@@ -1736,7 +1750,7 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
             width = (width + 2) / 3;
     } else if constexpr (Rows == 32 || Rows == 48) {
         // With inline refill on M48, full W2 width lets early CTAs immediately join routed work.
-        width = tiles == 2 ? (Rows == 48 ? shared_columns<S> : (2 * gates + 2) / 3) : gates;
+        width = tiles == 2 ? (Rows == 48 ? shared_columns<S> : (2 * gates + 2) / 3) : shared_columns<S>;
     }
     const int dense = teams ? teams * std::min(width, (grid - 1) / teams) : 0;
     const int workers = grid - dense;
@@ -1747,6 +1761,8 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
         // One CTA per pull group covers an entire tall routed slot in two passes.
         const int pulls = tall_gate ? PullGroups<Rows> :
                           Rows == 48 && p.tokens <= S::M / 2 ? CompactDispatchBlocks / 2 :
+                          (SP_MOE_DISPATCH_CES == 1 && (Rows == 32 || (Rows == 48 && !has_se)))
+                              ? 3 * p.options.grids.dispatch_units :
                           limited ? std::min(CompactDispatchBlocks, 2 * p.options.grids.dispatch_units) :
                           CompactDispatchBlocks;
         dispatch<Rows, 512, Order><<<pulls, 512, 0, stream>>>(p, pulls);
@@ -1810,6 +1826,12 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
         return err;
     if (auto err = hggcStreamWaitEvent(stream, done, 0); err != hggcSuccess)
         return err;
+    if constexpr (CompactDecode && H % 1280 == 0) {
+        if (p.tokens >= 128 && p.tokens < 192) {
+            finalize<160, true><<<p.tokens, 160, 0, stream>>>(p);
+            return hggcGetLastError();
+        }
+    }
     if constexpr (CompactDecode && H % 1024 == 0) {
         if (p.tokens >= 128) {
             finalize<128, true><<<p.tokens, 128, 0, stream>>>(p);

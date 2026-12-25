@@ -65,7 +65,8 @@ __device__ __forceinline__ void wait_tile(const uint32_t* ready, uint32_t epoch)
     if constexpr (Invalidate)
         isa::acquire_device(ready);
     else
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        // Avoid __ATOMIC_ACQUIRE, which emits a full CE-L2 wbinv on ppu_15.
+        asm volatile("" ::: "memory");
 }
 
 template <int Words>
@@ -83,7 +84,7 @@ struct DenseProject : BlockShape<M, N, KBytes, 64, StageCount, RowPanels> {
     };
     static constexpr int ScratchBytes = sizeof(Stage) * Shape::Stages;
 
-    template <bool RtWeights, int CycleCount, bool TileReady>
+    template <bool RtWeights, int CycleCount, bool TileReady, bool InvalidateReady = true>
     __device__ __forceinline__ static Result run(const uint8_t* a, const uint4* b, int rows, Stage* stages,
                                                 const uint32_t* ready, uint32_t epoch) {
         using Activation = copy::ActivationCopy<M, 64, KBytes, M, false, Shape::KGroups>;
@@ -104,7 +105,7 @@ struct DenseProject : BlockShape<M, N, KBytes, 64, StageCount, RowPanels> {
             if (warp == 0 && lane == 0) {
                 if constexpr (TileReady)
                     if (k == 0)
-                        wait_tile(ready, epoch);
+                        wait_tile<InvalidateReady>(ready, epoch);
                 Activation::issue(stage, a, nullptr, rows, k);
             }
             issue_weights(k, stage);
