@@ -28,6 +28,14 @@ def tile_boundaries(geometry, ranks, shared):
     if ranks not in (8, 16, 32, 64) or local > 64:
         return
 
+    if local == topk or ranks == 8:
+        # Reproduce the six-expert EP64 schedule in single-node CI. With one
+        # dispatch CE, the mixed batches straddle both ends of the M192 window.
+        vectors = [(119, 120) * (ranks // 2), (152, 153) * (ranks // 2)]
+        if local != topk:
+            vectors.append((128,) * ranks)
+        yield False, vectors, {'geometry': (hidden, intermediate, topk * ranks, topk)}
+
     # Keep adjacent grids in one workspace, including mixed grids across ranks.
     if shared:
         vectors = []

@@ -30,6 +30,10 @@ constexpr bool FewExperts = CompactDecode && CompactExperts <= 8;
 // One warp builds both the expert and row prefixes.
 constexpr bool CanOrderExperts = CompactDecode && CompactExperts <= 32;
 constexpr bool DeepPipeline = SP_MOE_DEEP_PIPELINE;
+// The header reserves at least eight peers. Only use CompactExperts for
+// this schedule when it matches the actual number of experts per rank.
+constexpr bool TallRoutedGate = SP_MOE_RANKS == CompactRanks && FewExperts &&
+                                CompactExperts == TopK && SP_MOE_DISPATCH_CES == 1;
 
 template <int Rows>
 constexpr int dispatch_threads = !CompactDecode ? 512 : 32 * (
@@ -156,6 +160,12 @@ inline int routed_rows(const Launch& p) {
             if (rows <= 16 && (DeepPipeline || (!FewExperts && (!p.shared_x || t > 32)))) return 32;
             if (!FewExperts && rows <= 32) return 48;
             if (rows <= 48) return 64;
+            if constexpr (TallRoutedGate) {
+                // Near M128, skew often forces another weight load. Switch half
+                // a panel early and leave 40 rows of slack before M192 spills.
+                if (rows >= 120 && rows <= 152)
+                    return 192;
+            }
             // Allow a quarter-panel of skew near the limit of two short M96
             // projections. Switching earlier adds a tile for most experts.
             constexpr int paired = 2 * short_rows<96>;

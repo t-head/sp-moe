@@ -1110,11 +1110,12 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
     const auto* weights = First ? p.w1 : p.w2;
     const auto* origins = First ? p.options.w1_origins : p.options.w2_origins;
     const uint32_t* ready = First ? p.tile_ready + slot : p.finished_first + slot * MaskWords;
-    // On short queues most W2 claims see a complete W1 tile. Otherwise
-    // the activation loader still acquires each missing K fragment.
+    // The tall gate staggers split W2 claims behind W1. Acquire the whole
+    // W1 tile here so both row ranges can use the same unchecked K loop.
+    constexpr bool WaitAll = !First && G::SplitDown && TallRoutedGate;
     constexpr bool Snapshot = !First && !G::SplitDown && (Rows != 128 || FewExperts);
     __shared__ uint32_t complete;
-    if constexpr (Snapshot) {
+    if constexpr (WaitAll || Snapshot) {
         if (!threadIdx.x) {
             const uint32_t flip = -(uint32_t(gen) & 1u);
             constexpr int cols = 2 * I / G::N;
@@ -1122,10 +1123,17 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
             #pragma unroll
             for (int word = 0; word < (cols + 31) / 32; ++word) {
                 const uint32_t bits = (word + 1) * 32 <= cols ? 0xffffffffu : (1u << (cols % 32)) - 1u;
-                const uint32_t value = isa::acquire_device(ready + word) ^ flip;
-                all &= (value & bits) == bits;
+                if constexpr (WaitAll) {
+                    while (isa::load_bypass(ready + word) != (bits & ~flip))
+                        isa::pause();
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                } else {
+                    const uint32_t value = isa::acquire_device(ready + word) ^ flip;
+                    all &= (value & bits) == bits;
+                }
             }
-            complete = all;
+            if constexpr (Snapshot)
+                complete = all;
         }
         __syncthreads();
     }
@@ -1134,8 +1142,8 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
         constexpr int Words = mma::MXWeightWords<Narrow>;
         const auto* b = weights + packet * (K / 32) * Words;
         const uint32_t origin = Narrow ? isa::load_bypass(origins + packet / 2 + warp / P::MWarps / 2) : 0u;
-        if constexpr (Snapshot) {
-            if (complete)
+        if constexpr (WaitAll || Snapshot) {
+            if (WaitAll || complete)
                 return P::template run<false, 1, false, Narrow>(
                     a, scales, b, tile.rows, reinterpret_cast<typename P::Storage*>(memory),
                     nullptr, 0, origin);
@@ -1338,8 +1346,11 @@ __device__ __forceinline__ void compute_queue(const Launch& p, int workers) {
             // Before W1 drains, each W2 claim follows a distinct W1 claim
             // at or beyond the lead. On wrap, alternate after every such claim to
             // bound the live slots. Stagger claims only when the full queue fits.
+            // Interleave more split W2 work with a tall gate to shorten the tail.
             const bool eligible = !plan.columns_first && n + step >= uint32_t(plan.first) &&
-                                  (reuse || (late || eager ? n + workers >= w1_count : L1 > L2 || !(n & down_mask)));
+                                  (reuse || (late || eager ? n + workers >= w1_count :
+                                             L1 > L2 || (TallRoutedGate && Height == 192 ?
+                                                         n % 3 == 0 : !(n & down_mask))));
             take_down = drained || (!take_down && eligible);
         }
         __syncthreads();
@@ -1535,7 +1546,7 @@ inline hggcError_t configure(const Partition& part, FP4BlockBudget& budget) {
         if (auto err = configure_shared(PairedShared{}); err != hggcSuccess)
             return err;
     }
-    if constexpr ((Rows == 96 || Rows == 128) && CanOrderExperts)
+    if constexpr ((Rows == 96 || Rows == 128 || (Rows == 192 && TallRoutedGate)) && CanOrderExperts)
         return configure_shared(TallShared{});
     return hggcSuccess;
 }
@@ -1620,12 +1631,13 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
         return err;
     constexpr int gates = 2 * I / S::N;
     int width = shared_columns<S>;
-    if constexpr (Rows == 128 && CanPairShared && S::M == TallShared::M) {
+    constexpr bool tall_gate = Rows == 192 && TallRoutedGate;
+    if constexpr ((Rows == 128 || tall_gate) && CanPairShared && S::M == TallShared::M) {
         // Keep M192 on two passes unless its last panel is live on a short
         // expert list. M256 uses the full grid to release routed workers early.
         if (!FewExperts || p.tokens <= TallShared::M - TileM)
             width = (std::max(gates, H / S::N) + 1) / 2;
-    } else if constexpr (SP_MOE_DISPATCH_CES == 1 && Rows == 128 && S::M == 128) {
+    } else if constexpr (SP_MOE_DISPATCH_CES == 1 && S::M == 128 && (Rows == 128 || tall_gate)) {
         // Leave room for routed work. One SE tile can share two passes
         // across a short expert list. Two teams target three gate passes.
         if (FewExperts && compact && teams == 1)
@@ -1648,7 +1660,9 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
         // Use up to two pull CTAs per dispatch unit for two- and
         // three-stripe tiles. A short M48 batch needs only half a grid.
         const bool limited = Rows <= 48 || (has_se && Order == ExpertOrder::ShortFirst);
-        const int pulls = Rows == 48 && p.tokens <= S::M / 2 ? CompactDispatchBlocks / 2 :
+        // One CTA per pull group covers an entire tall routed slot in two passes.
+        const int pulls = tall_gate ? PullGroups<Rows> :
+                          Rows == 48 && p.tokens <= S::M / 2 ? CompactDispatchBlocks / 2 :
                           limited ? std::min(CompactDispatchBlocks, 2 * p.options.grids.dispatch_units) :
                           CompactDispatchBlocks;
         dispatch<Rows, 512, Order><<<pulls, 512, 0, stream>>>(p, pulls);
@@ -1782,6 +1796,11 @@ inline hggcError_t launch(const Launch& p, hggcStream_t stream, hggcStream_t sid
             return launch_roles<128>(p, stream, side, start, done);
         default:
             if constexpr (CanOrderExperts) {
+                if constexpr (TallRoutedGate) {
+                    // Keep one SE team when the batch crosses the M128 boundary.
+                    if (p.shared_x && p.tokens > SharedPlan<192>::M && p.tokens <= TallShared::M)
+                        return launch_roles<192, ExpertOrder::LongFirst, TallShared>(p, stream, side, start, done);
+                }
                 if constexpr (CanPairShared) {
                     if (p.shared_x && p.tokens > TallShared::M && p.tokens <= PairedShared::M)
                         return launch_roles<192, ExpertOrder::LongFirst, PairedShared>(p, stream, side, start, done);
