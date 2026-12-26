@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+import psutil
 from junit_xml import TestCase, TestSuite
 
 OUTPUT_XML = "test-results.xml"
@@ -90,6 +91,40 @@ def apply_extra_test_args(case_command):
     return case_command
 
 
+def stop_case(process):
+    # torchrun starts workers in separate sessions. Find them before killing
+    # the launcher, while their parent links still identify this test.
+    try:
+        workers = psutil.Process(process.pid).children(recursive=True)
+    except psutil.Error as exc:
+        print(f"Could not list test descendants: {exc}", flush=True)
+        workers = []
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        print(f"Could not stop test process group {process.pid}: {exc}", flush=True)
+    for worker in workers:
+        try:
+            worker.kill()
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error as exc:
+            print(f"Could not stop test process {worker.pid}: {exc}", flush=True)
+
+    # A worker stuck in the driver can still hold a copy of the output pipe.
+    # Bound both the final read and the wait for the launcher to exit.
+    try:
+        output, _ = process.communicate(timeout=5)
+        return output
+    except subprocess.TimeoutExpired as exc:
+        print("Timed out draining test output after termination", flush=True)
+        return exc.output
+    finally:
+        process.stdout.close()
+
+
 def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEOUT_SECONDS):
     effective_command = apply_extra_test_args(case_command)
     test_name = derive_test_name(case_command)
@@ -110,7 +145,7 @@ def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEO
             shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            preexec_fn=os.setsid,
+            start_new_session=True,
         )
         assert process.stdout is not None
         deadline = start_time + timeout_seconds
@@ -170,7 +205,7 @@ def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEO
 
         if returncode == 0 and not failed_keyword_found:
             print(f"Passed: {test_name} ({duration:.1f}s)", flush=True)
-            return junit_case, True
+            return junit_case, "passed"
 
         reason = (
             f"exit code {returncode}"
@@ -193,20 +228,11 @@ def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEO
             reason,
             kernel_lines=collect_kernel_error_lines(),
         )
-        return junit_case, False
+        return junit_case, "failed"
 
     except subprocess.TimeoutExpired:
         if process is not None:
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            if process.stdout is not None:
-                try:
-                    os.set_blocking(process.stdout.fileno(), True)
-                except OSError:
-                    pass
-            output, _ = process.communicate()
+            output = stop_case(process)
             tail_text = decoder.decode(output or b"", final=True)
             if tail_text:
                 print(tail_text, end="", flush=True)
@@ -225,14 +251,11 @@ def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEO
             reason,
             kernel_lines=collect_kernel_error_lines(),
         )
-        return junit_case, False
+        return junit_case, "stop"
 
     except Exception as exc:
         if process is not None and process.poll() is None:
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            stop_case(process)
         duration = time.monotonic() - start_time
         junit_case.elapsed_sec = duration
         print(f"Exception: {test_name}, error: {exc}", flush=True)
@@ -244,7 +267,7 @@ def run_one_case(index, case_command, total_count, timeout_seconds=DEFAULT_TIMEO
             extra_lines=(str(exc),),
             kernel_lines=collect_kernel_error_lines(),
         )
-        return junit_case, False
+        return junit_case, "stop"
 
 
 def parse_commands(filepath):
@@ -282,10 +305,19 @@ def run_cases(caselist_path, build_dir, output_xml=OUTPUT_XML, timeout_seconds=D
     total_count = len(test_commands)
 
     for index, cmd in enumerate(test_commands, 1):
-        case_obj, ok = run_one_case(index, cmd, total_count, timeout_seconds=timeout_seconds)
+        case_obj, outcome = run_one_case(index, cmd, total_count, timeout_seconds=timeout_seconds)
         all_cases.append(case_obj)
-        if ok:
+        if outcome == "passed":
             passed_count += 1
+        elif outcome == "stop":
+            # A detached worker may still own a PPU even after its launcher exits.
+            reason = "Previous command timed out or the test runner failed"
+            for pending in test_commands[index:]:
+                skipped = TestCase(name=derive_test_name(pending), classname="spMoeTest")
+                skipped.add_skipped_info(message=reason)
+                all_cases.append(skipped)
+            print(f"Stopping suite: {reason}. Skipped {total_count - index} commands.", flush=True)
+            break
 
     output_xml_path = os.path.abspath(output_xml)
     os.makedirs(os.path.dirname(output_xml_path), exist_ok=True)

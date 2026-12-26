@@ -8,7 +8,9 @@ import torch
 import torch.distributed as dist
 
 from .. import _C
-from ..jit_kernels.heuristics.fp4_sp_moe import TILE_HEIGHTS, get_dispatch_ces, get_ring_tokens, use_deep_pipeline
+from ..jit_kernels.heuristics.fp4_sp_moe import (
+    TILE_HEIGHTS, get_dispatch_ces, get_ring_tokens, use_deep_pipeline, use_split_m96,
+)
 from ..jit_kernels.impls.fp4_sp_moe import prepare_kernel
 from ..layout.fp4_sp_moe import (
     HEADER_BYTES, LOCAL_RANKS, MAX_RANKS, MAX_RETURN_SLOTS, FP4SPBufferLayout, align, check_weight_dimensions,
@@ -71,7 +73,10 @@ class FP4SPSymmBuffer:
         self._device = device = torch.device('cuda', torch.cuda.current_device())
         cache = Path(cache_dir or Path.home() / '.cache/sp_moe').expanduser().resolve()
         deep_pipeline = use_deep_pipeline(layout, intermediate_hidden, shared_fp8_fp8_ptpc)
-        self._module = prepare_kernel(layout, intermediate_hidden, self.dispatch_ces, cache, deep_pipeline)
+        split_m96 = use_split_m96(layout, intermediate_hidden, shared_fp8_fp8_ptpc)
+        self._module = prepare_kernel(
+            layout, intermediate_hidden, self.dispatch_ces, cache, deep_pipeline, split_m96,
+        )
         native_header_bytes = self._module.header_bytes
         if align(native_header_bytes, HEADER_BYTES) != layout.header_bytes:
             raise RuntimeError(

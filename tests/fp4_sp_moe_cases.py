@@ -34,7 +34,26 @@ def tile_boundaries(geometry, ranks, shared):
         vectors = [(119, 120) * (ranks // 2), (152, 153) * (ranks // 2)]
         if local != topk:
             vectors.append((128,) * ranks)
-        yield False, vectors, {'geometry': (hidden, intermediate, topk * ranks, topk)}
+        if shared:
+            # Exercise adjacent partial batches with the same eight pull groups.
+            vectors.append((123, 124) * (ranks // 2))
+        else:
+            # Straddle M144 with adjacent outgoing batch sizes.
+            vectors.append((144, 145) * (ranks // 2))
+        compact_geometry = (hidden, intermediate, topk * ranks, topk)
+        yield False, vectors, {'geometry': compact_geometry}
+        # Only experts with 129 to 144 rows use M144, even at 152 tokens.
+        # Exercise both load warps with compact scales and inline scales on either layer.
+        rows144 = ((127, 128, 129, 143, 144, 144), (128, 129, 130, 142, 143, 144))
+        rows152 = ((127, 128, 129, 143, 144, 145), (128, 129, 144, 145, 151, 152))
+        if not shared:
+            yield False, [(144,) * ranks], {'geometry': compact_geometry, 'expert_rows': rows144}
+        yield False, [(152,) * ranks], {'geometry': compact_geometry, 'expert_rows': rows152}
+        for spans in ((3, 3), (3, 4), (4, 3)):
+            yield False, [(152 if shared else 144,) * ranks], {
+                'geometry': compact_geometry, 'expert_rows': rows152 if shared else rows144,
+                'scale_spans': spans,
+            }
 
     # Keep adjacent grids in one workspace, including mixed grids across ranks.
     if shared:
@@ -52,8 +71,8 @@ def tile_boundaries(geometry, ranks, shared):
             vectors.extend([(first,) + (1,) * (ranks - 1), (1,) + (first,) * (ranks - 1)])
         yield False, vectors, {}
 
-        # The standard EP8/16 shapes never select the M256 shared tile.
-        # Keep the model dimensions and give each rank 14 routed experts.
+        # Use 14 routed experts per rank to cross the M96 cutoff before
+        # the shared projection switches from M192 to M256.
         if ranks in (8, 16):
             last = 80 * 14 // topk
             vectors = [(n,) * ranks for n in (last, last + 1, 191, 193, 248, 255, 256, 257)]
@@ -62,9 +81,17 @@ def tile_boundaries(geometry, ranks, shared):
                 vectors.extend([(n,) + (1,) * (ranks - 1), (1,) + (n,) * (ranks - 1)])
             yield False, vectors, {'geometry': (hidden, intermediate, 14 * ranks, topk)}
 
-    # Exercise the tall W1 slot and both W2 row ranges, including a tail
-    # in the next slot. Also switch between paired and single gate tickets.
+    # Exercise M64 and M96 projections and a second slot. Only the
+    # routed-only schedule splits W2 columns for these projections.
     if 8 < local <= 32:
+        tokens = 64 * local // topk
+        if tokens >= 97:
+            yield False, [(tokens,) * ranks], {
+                'expert_rows': ((1, 63, 64, 65, 95, 96), (63, 64, 65, 95, 96, 97)),
+            }
+
+        # Exercise the tall W1 slot and both W2 row ranges, including a tail
+        # in the next slot. Also switch between paired and single gate tickets.
         boundary = 127 * local // topk + 1
         for counts in (
             ((63, 64, 65, 127, 128, 129), (159, 160, 161, 191, 192, 193)),

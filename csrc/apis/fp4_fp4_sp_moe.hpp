@@ -228,6 +228,8 @@ public:
         check_status(configure(&params.options.grids, show), "CE partitioning");
     }
 
+    int dispatch_units() const { return params.options.grids.dispatch_units; }
+
     std::vector<int> routed_blocks() const {
         std::vector<int> result;
         for (const auto& tile : params.options.grids.tiles) result.push_back(tile.routed);

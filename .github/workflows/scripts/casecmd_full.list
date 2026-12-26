@@ -4,6 +4,8 @@
 # W4A8 routed & routed+SE full accuracy suites
 bash scripts/run.sh test
 bash scripts/run_se.sh test
+# Repeat the rank-0 ring wrap after asymmetric inputs on the same workspace.
+bash scripts/run_se.sh test --case-category asymmetric --replays 10
 
 # W4A4 routed & routed+SE full accuracy suites
 bash scripts/run_fp4.sh test
