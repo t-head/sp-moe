@@ -76,10 +76,11 @@ constexpr int tile_n = Rows == 16 || Rows == 192 ? 128 :
 // Size each slot for the narrowest W1 task.
 constexpr int MaskWords = (I / 64 + 31) / 32;
 
-// A 512-thread CTA moves 16 rows per pass. Divide M48 and M96
-// into single-pass stripes. M128 and M192 use up to two passes per group.
+// A 512-thread CTA moves 16 rows per pass. Eight groups cover the first
+// 128 rows of the tall M192 gate in one pass for both routed and fused work.
 template <int Rows>
 constexpr int PullGroups = Rows == 32 ? 2 : Rows == 48 ? 3 :
+                           Rows == 192 && TallRoutedGate ? 8 :
                            (Rows == 96 || (Rows == 192 && CanOrderExperts)) ? 6 :
                            (Rows == 64 || Rows == 128) ? 4 : 0;
 

@@ -757,8 +757,8 @@ def check(args, group, *, cases, shared_fp8_fp8_ptpc, readiness=False, scale_spa
                     (args.capacity,) + (0,) * (ranks - 1)]
         if readiness and not shared_fp8_fp8_ptpc and ranks > 1:
             vectors.append((min(8, args.capacity),) + (0,) * (ranks - 1))
-    # Concentrate routes on rank 0. At the default capacity the ring wraps
-    # while its small SE grid starts refilling.
+    # A small local batch selects a narrow grid on rank 0. Concentrate
+    # remote routes there to force slot reuse at the default capacity.
     wrap_case = None
     if (has_asymmetric and shared_fp8_fp8_ptpc and not args.per_rank_tokens_list
             and ranks in (8, 16) and args.capacity >= 16):

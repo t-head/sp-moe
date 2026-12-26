@@ -23,7 +23,10 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, dispatch_ces):
             (8, 128): 32, (8, 256): 48, (16, 128): 48, (16, 256): 96,
             (32, 128): 96, (32, 256): 192, (64, 64): 96, (64, 256): 96,
         }.get((ranks, tokens))
-        if (ranks, tokens) == (64, 128) and dispatch_ces == 1:
+        # EP32 keeps the M96 routed pitch when SE switches to a larger tile.
+        if ranks == 32 and 128 < tokens <= 160:
+            height = 96
+        if ranks == 64 and 120 <= tokens <= 152 and dispatch_ces == 1:
             height = 192
     yield 'rank_zero', variants, height
     if ranks == 64 and routes <= 16:
@@ -59,10 +62,12 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, dispatch_ces):
             edges_a = [1, 16, 17, 32, 33, 96, 96, 96, 96, 96, 96, 93]
             edges_b = [47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 1]
         cases = [('m96_even', (even, even)), ('m96_edges', (edges_a, edges_b))]
-    elif ranks == 64 and height == 192:
+    elif ranks == 64 and height == 192 and tokens in (123, 124, 127, 128, 129):
         # Alternate six single-slot experts with a spill across the M192 boundary.
-        # Straddle both W2 split points while keeping 768 routes on every owner.
-        cases = [('m192_split_spill', ([65, 127, 128, 129, 159, 160], [63, 64, 96, 161, 191, 193]))]
+        # Keep the 193-row spill and adjust one expert per input so that
+        # both distributions have exactly tokens * topk routes.
+        trim = (128 - tokens) * topk
+        cases = [('m192_split_spill', ([65, 127, 128, 129, 159, 160 - trim], [63 - trim, 64, 96, 161, 191, 193]))]
     elif ranks in (8, 16, 32, 64) and (experts, topk) == (384, 6) and routes in (24 * local, 32 * local):
         # Stay within the ring. Alternate full 16-row stripes with partial
         # and empty ones, including an expert spilling into a second tile.
@@ -87,10 +92,31 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, dispatch_ces):
         yield name, inputs, height
 
 
-def _stripes_ready(workspace, tiles, routes, height):
+def _expected_dispatch(workspace, tokens, height):
+    # Predict (stripe groups, CTAs) for the DSV4.1-Flash readiness cases.
+    # The device trace must not supply the expected number of exit tickets.
+    local = workspace.layout.local_experts
+    shared = workspace.num_shared_experts
+    if height == 192:
+        if local == workspace.num_topk and workspace.dispatch_ces == 1:
+            return 8, 9 if not shared and tokens < 128 else 8
+        return 6, 8
+    groups = height // 16
+    if height == 48 and tokens <= 64:
+        return groups, 4
+    if workspace.dispatch_ces == 1 and (height == 32 or (height == 48 and not shared)):
+        return groups, 3 * workspace._plan.dispatch_units
+    if height <= 48 or (height == 96 and tokens <= 128 and shared):
+        return groups, min(8, 2 * workspace._plan.dispatch_units)
+    if height == 96 and tokens <= 128 and 8 < local <= 2 * workspace.num_topk:
+        return groups, 7
+    return groups, 8
+
+
+def _stripes_ready(workspace, tokens, tiles, routes, height):
     q = workspace._role_meta[:16].cpu().tolist()
-    blocks = workspace._placement[21].item()
-    if q[2] != tiles or q[7] != routes or blocks <= 0:
+    groups, blocks = _expected_dispatch(workspace, tokens, height)
+    if q[2] != tiles or q[7] != routes or workspace._placement[21].item() != blocks:
         return False
     if not tiles:
         # Empty owners leave the previous launch's slots untouched.
@@ -98,8 +124,7 @@ def _stripes_ready(workspace, tiles, routes, height):
     ring = workspace._ring_rows // height
     reuse = tiles > ring
     # On wrap each warp claims individual rows and one exit ticket. Otherwise
-    # a CTA claims a stripe group (two M16 stripes for M192) and one exit.
-    groups = 6 if height == 192 else height // 16
+    # a CTA claims stripe groups until it receives an exit ticket.
     pulls = routes + blocks * 16 if reuse else tiles * groups + blocks
     width = 128 if height == 192 else 512 if height == 32 else 256
     w1 = 2 * workspace.intermediate_hidden // width
@@ -186,7 +211,7 @@ def check_alternating(args, group, shared):
                 finite = bool(torch.isfinite(output).all())
                 # Reduce worst-case evidence. A stale result on any rank fails the entire replay.
                 exact, routed_ok, shared_ok = _ab_matches(workspace, output, *references[v])
-                credits_ok = height is None or _stripes_ready(workspace, *credits[v])
+                credits_ok = height is None or _stripes_ready(workspace, tokens, *credits[v])
                 ok = finite and fixed and exact and routed_ok and shared_ok and credits_ok
                 info = torch.tensor([ok, fixed, finite, -current, previous, routed_ok, shared_ok, credits_ok],
                                     dtype=torch.float64, device='cpu')

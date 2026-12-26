@@ -4,8 +4,8 @@
 namespace {
 
 template <class Plan>
-void register_plan(pybind11::module_& m, const char* name) {
-    pybind11::class_<Plan>(m, name)
+pybind11::class_<Plan> register_plan(pybind11::module_& m, const char* name) {
+    return pybind11::class_<Plan>(m, name)
         .def(pybind11::init<const pybind11::object&, int>())
         .def("routed_blocks", &Plan::routed_blocks)
         .def("bind", &Plan::bind)
@@ -18,5 +18,6 @@ void register_plan(pybind11::module_& m, const char* name) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     register_plan<sp_moe::SPPlan>(m, "SPPlan");
-    register_plan<sp_moe::FP4SPPlan>(m, "FP4SPPlan");
+    register_plan<sp_moe::FP4SPPlan>(m, "FP4SPPlan")
+        .def_property_readonly("dispatch_units", &sp_moe::FP4SPPlan::dispatch_units);
 }

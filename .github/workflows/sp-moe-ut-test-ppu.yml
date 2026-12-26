@@ -257,7 +257,7 @@ jobs:
             which hgcc || true
             echo "PPU_SDK=${PPU_SDK:-}"
 
-            pip install "setuptools==69.5.1" wheel ninja junit-xml
+            pip install "setuptools==69.5.1" wheel ninja junit-xml psutil
 
             # Write build logs outside the repo so `git status --porcelain` stays clean
             # and setup.py does not append `.dirty` to the wheel version.

@@ -4,6 +4,8 @@
 # Include the W4A8 M80 grid and both directions of rank imbalance.
 bash scripts/run.sh test
 bash scripts/run_se.sh test
+# Repeat the rank-0 ring wrap after asymmetric inputs on the same workspace.
+bash scripts/run_se.sh test --case-category asymmetric --replays 10
 
 # W4A4 includes shared tile transitions with 14 experts per rank in the SE suite.
 bash scripts/run_fp4.sh test

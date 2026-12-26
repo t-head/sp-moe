@@ -187,7 +187,7 @@ __device__ __forceinline__ void activate(const Launch& p, const mma::Accumulator
     }
 }
 
-template <int Rows, int NTile, typename Project>
+template <int Rows, int NTile, typename Project, bool StagePadding>
 __device__ __forceinline__ void routed_staged_store(const Launch& p, const typename Project::Result& acc,
                                                     int live_rows, int base, int column, uint8_t* memory) {
     constexpr int Vectors = NTile / 8;
@@ -215,7 +215,7 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
                 dst[Project::MPanels * TileM * Vectors] = packed.second;
             } else {
                 const int row = (warp_m * Project::MPanels + m) * TileM + lane / 4 + r * 8;
-                if (row >= live_rows)
+                if (!StagePadding && row >= live_rows)
                     continue;
                 const auto packed = pack_return_row(acc.block[m], r);
                 auto* lane_values = staging + row * Vectors + warp_n * 8 + (lane % 4) * 2;

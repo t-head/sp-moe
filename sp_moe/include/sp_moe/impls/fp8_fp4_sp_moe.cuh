@@ -584,13 +584,12 @@ __device__ __forceinline__ void compact_routes(const Launch& p, Queues& q) {
         }
     }
     __syncthreads();
-    // The tile queue pulls directly from return_rows. Only the row
-    // queue, including ring reuse, needs a second index of live routes.
+    // Both the tile queue and wrapped W1 pulls read return_rows directly.
     const int tiles = wave_sums[0][1] + (Waves == 2 ? wave_sums[Waves - 1][1] : 0);
     const int total = wave_sums[0][0] + (Waves == 2 ? wave_sums[Waves - 1][0] : 0);
-    const bool need_index = tiles > p.options.ring_rows / Rows ||
-                            (!Groups && !striped_pull<Rows, DispatchThreads>(tiles, total) &&
-                             !light_pull<DispatchThreads>(tiles, total));
+    const bool need_index = tiles <= p.options.ring_rows / Rows && !Groups &&
+                            !striped_pull<Rows, DispatchThreads>(tiles, total) &&
+                            !light_pull<DispatchThreads>(tiles, total);
     auto scatter = [&](uint32_t entry, int row) {
         const int e = entry >> ReturnPeerShift;
         constexpr int Short = short_rows<Rows>;
@@ -707,6 +706,16 @@ __device__ __forceinline__ void pull_tiles(const Launch& p, Queues& q, int tiles
     }
 }
 
+__device__ __forceinline__ uint32_t route_descriptor(const Launch& p, uint32_t epoch, int expert, int row) {
+    const int lo = expert * p.ranks;
+    int src = 0;
+    while (row >= int(isa::load_bypass(p.route_counts + lo + src)))
+        ++src;
+    const uint32_t pos = isa::load_bypass(p.route_counts + Experts + lo + src) + uint32_t(row);
+    const int j = isa::load_bypass(route_bank(p, p.rank, src, epoch) + 2 * (Experts / p.ranks) + pos);
+    return encode_return_row(src, j);
+}
+
 // The row queue credits any padding to the final live row. Both queues
 // release W1 only after the corresponding stores have drained.
 template <int Height, int DispatchThreads = dispatch_threads<Height>, ExpertOrder Order = ExpertOrder::Natural>
@@ -732,6 +741,10 @@ __global__ __launch_bounds__(DispatchThreads, 1) void dispatch(Launch p, int blo
     const int ring = p.options.ring_rows / Rows;
     const int tiles = int(isa::load_bypass(&q.tiles));
     const int total = int(isa::load_bypass(&q.total));
+    // A graph replay can defer the routed grid until dispatch exits.
+    // Only fill the first generation here, without waiting for a W1 retirement.
+    if (compact && tiles > ring)
+        return pull_tiles<Rows, DispatchThreads, 1>(p, q, ring, gridDim.x);
     if constexpr (CompactDecode && Height == 16 && DispatchThreads == 256) {
         // With more experts than lanes, spread the row queue across the
         // full grid once an average tile can occupy half a CTA of pulls.
@@ -742,29 +755,22 @@ __global__ __launch_bounds__(DispatchThreads, 1) void dispatch(Launch p, int blo
         if (int(blockIdx.x) >= blocks)
             return;
         if constexpr (Rows > 2 * TileM) {
-            if (compact && tiles <= ring && striped_pull<Rows, DispatchThreads>(tiles, total))
+            if (compact && striped_pull<Rows, DispatchThreads>(tiles, total))
                 return pull_tiles<Rows, DispatchThreads, Rows / (2 * Warps)>(p, q, tiles, blocks);
         }
-        if (compact && tiles <= ring && light_pull<DispatchThreads>(tiles, total))
+        if (compact && light_pull<DispatchThreads>(tiles, total))
             return pull_tiles<Rows, DispatchThreads, 1>(p, q, tiles, blocks);
     }
     if constexpr (CompactDecode && Groups != 0) {
-        // On a wrap the row-based path below waits for the previous
-        // generation to retire before overwriting dispatch storage.
-        if (compact && tiles <= ring)
+        if (compact)
             return pull_tiles<Rows, DispatchThreads, Groups>(p, q, tiles, blocks);
     }
     const auto* ends = expert_ends(p);
     int e = 0;
-    // During ring reuse, a late CTA must not own an earlier row while
-    // resident warps wait for that slot to retire. Claim in order on
-    // wrap, as in the ordered expert queue.
+    // The non-compact row queue is in tile order, so each warp can
+    // stop at the first row outside the initial ring.
     for (int step = 0;; ++step) {
-        int i = warp + step * blocks * (DispatchThreads / 32);
-        if (Order != ExpertOrder::Natural || tiles > ring) {
-            const unsigned ticket = lane == 0 ? atomicAdd(&q.pull, 1u) : 0u;
-            i = int(__shfl_sync(0xffffffffu, ticket, 0));
-        }
+        const int i = warp + step * blocks * (DispatchThreads / 32);
         if (i >= total)
             break;
         int src, j, block, r;
@@ -783,24 +789,18 @@ __global__ __launch_bounds__(DispatchThreads, 1) void dispatch(Launch p, int blo
             const int row = i - (e ? int(isa::load_bypass(ends + e - 1)) : 0);
             block = isa::load_bypass(ends + local + e) + row / Rows;
             r = row % Rows;
-            src = 0;
-            const int lo = e * p.ranks;
-            while (row >= int(isa::load_bypass(p.route_counts + lo + src)))
-                ++src;
-            const uint32_t pos = isa::load_bypass(p.route_counts + Experts + lo + src) + uint32_t(row);
-            j = isa::load_bypass(route_bank(p, p.rank, src, epoch) + 2 * local + pos);
+            if (block >= ring)
+                break;
+            const uint32_t desc = route_descriptor(p, epoch, e, row);
+            src = desc >> ReturnPeerShift;
+            j = desc & ReturnSlotMask;
             last = i + 1 == int(isa::load_bypass(ends + e));
         }
-        const int slot = block % ring;
-        const int gen = block / ring;
-        if (gen && lane == 0)
-            wait_for(p.options.retired + 2 * slot, gen * (2 * I / tile_n<Height>));
-        __syncwarp();
-        pull_row<Rows>(p, slot, r, block, src, j, compact);
+        pull_row<Rows>(p, block, r, block, src, j, compact);
         isa::wait_stores();
         __syncwarp();
         if (!lane)
-            publish_pull(p, q, slot, last ? Rows - r : 1u, true);
+            publish_pull(p, q, block, last ? Rows - r : 1u, true);
     }
 }
 
@@ -1348,6 +1348,34 @@ __global__ void shared_kernel(Launch p, int teams) {
     shared_work<G>(p, teams);
 }
 
+// W1 tickets are issued in tile-major order. Column zero is always
+// claimed before any consumer of the same tile, and all readers of the
+// previous generation have been issued before it can wait for them.
+template <int Rows, int Columns>
+__device__ __forceinline__ void refill_input(const Launch& p, int idx, int ring) {
+    const int slot = idx % ring, gen = idx / ring;
+    if (!threadIdx.x)
+        wait_for(p.options.retired + 2 * slot, gen * Columns);
+    __syncthreads();
+    const int rows = isa::load_bypass(&p.tiles[idx].rows);
+    const bool compact = compact_routes_enabled(p);
+    for (int r = threadIdx.x / 32; r < rows; r += blockDim.x / 32) {
+        uint32_t desc;
+        if (compact) {
+            desc = isa::load_bypass(p.return_rows + idx * Rows + r);
+        } else {
+            const int e = isa::load_bypass(&p.tiles[idx].expert);
+            const int start = isa::load_bypass(expert_ends(p) + Experts / p.ranks + e);
+            desc = route_descriptor(p, isa::load_bypass(&queues(p).metadata), e, (idx - start) * Rows + r);
+        }
+        pull_row<Rows>(p, slot, r, idx, desc >> ReturnPeerShift, desc & ReturnSlotMask, compact);
+    }
+    isa::wait_stores();
+    __syncthreads();
+    if (!threadIdx.x)
+        isa::release_device(p.tile_ready + slot, uint32_t(gen + 1) * Rows);
+}
+
 enum class Refill { None, Pending, Active };
 
 template <int Height, bool Assist = false, bool OrderExperts = false, bool FromShared = false>
@@ -1451,12 +1479,16 @@ __global__ __launch_bounds__(TileGeometry<Height>::Threads, 1) void compute(Laun
             const int job = int(ticket);
             const int idx = job / L1, col = job % L1;
             const int slot = idx % ring;
+            if constexpr (!Assist && !FromShared) {
+                if (idx >= ring && !col)
+                    refill_input<Rows, L1>(p, idx, ring);
+            }
             const Tile tile = project(std::true_type{}, idx, col);
             isa::wait_stores();
             __syncthreads();
             if (!threadIdx.x) {
                 // The last W1 column acquires all BF16 stores for this
-                // generation. Dispatch can reuse the input slot now.
+                // generation. The next W1 tile can reuse the input slot now.
                 const uint32_t prior = arrive(p.options.retired + 2 * slot);
                 last = prior + 1 == uint32_t((idx / ring + 1) * L1);
                 if (last && p.options.placement)
@@ -1758,8 +1790,7 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
         const int pulls = short_gate ? units :
                           narrow_dispatch ? std::max(4, units) :
                           small_gate && CompactExperts > 32 ? 2 * units : units;
-        // A pull can wait for W1 to retire a slot. Fit the entire grid on
-        // the partition so pending dispatch CTAs never block W1 admission.
+        // Keep all dispatch CTAs within the partition's residency budget.
         const int blocks = std::min(budget.dispatch, compact && Rows == 16 ? 2 * units : pulls);
         dispatch<Rows><<<blocks, dispatch_threads<Rows>, 0, stream>>>(p, std::min(blocks, pulls));
     }

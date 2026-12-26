@@ -18,6 +18,11 @@ def use_deep_pipeline(layout, intermediate, shared):
     return not shared and layout.local_experts <= 8 and _compact(layout, intermediate)
 
 
+def use_split_m96(layout, intermediate, shared):
+    # Only these routed-only workspaces need a different M96 kernel.
+    return not shared and 8 < layout.local_experts <= 32 and _compact(layout, intermediate)
+
+
 def get_dispatch_ces(layout, intermediate):
     requested = os.environ.get('SP_MOE_DISPATCH_CES')
     if requested is not None:

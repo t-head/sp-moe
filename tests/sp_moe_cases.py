@@ -102,7 +102,8 @@ def quantize(x):
 @triton.jit
 def _w1_fp32(X, W, Out, M, N: tl.constexpr, K: tl.constexpr):
     # The FP8 MMA accumulates differently from a BF16 dot of the same values.
-    expert = tl.program_id(2)
+    # The per-rank weight tensor can span more than 2**31 elements.
+    expert = tl.program_id(2).to(tl.int64)
     rows = expert * M + tl.program_id(1) * 16 + tl.arange(0, 16)
     cols = tl.program_id(0) * 64 + tl.arange(0, 64)
     acc = tl.full((16, 64), 0., tl.float32)
