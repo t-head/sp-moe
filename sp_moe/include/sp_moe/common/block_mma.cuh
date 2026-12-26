@@ -142,7 +142,7 @@ struct DenseProject : BlockShape<M, N, KBytes, 64, StageCount, RowPanels> {
             #pragma unroll
             for (int slot = 0; slot < Step; ++slot) {
                 isa::wait_group<Ahead - 1>();
-                __syncthreads();
+                isa::sync_tsm();
                 const int k = base + slot;
                 issue(k + Ahead, slot_for(slot + Ahead));
                 compute(k);
@@ -154,7 +154,7 @@ struct DenseProject : BlockShape<M, N, KBytes, 64, StageCount, RowPanels> {
                 isa::wait_group<Ahead - 1>();
             else
                 isa::wait_all();
-            __syncthreads();
+            isa::sync_tsm();
             if (k + Ahead < Shape::KGroups)
                 issue(k + Ahead, slot_for(k + Ahead));
             compute(k);

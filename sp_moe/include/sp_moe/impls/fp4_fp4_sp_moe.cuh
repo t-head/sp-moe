@@ -75,6 +75,28 @@ __device__ __forceinline__ void pack_input(const uint4* input, uint32_t* x, uint
         isa::store_bypass(sf_out + i / 4, uint8_t(exp));
 }
 
+__device__ __forceinline__ uint32_t quant_linear_u4(uint4 v, uint32_t& exp_out) {
+    const uint32_t pairs[] = {v.x, v.y, v.z, v.w};
+    uint32_t peak = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        peak = max(peak, max(pairs[j] & 0x7fffu, (pairs[j] >> 16) & 0x7fffu));
+    peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 1, 4));
+    peak = max(peak, __shfl_xor_sync(0xffffffffu, peak, 2, 4));
+    const float sf = isa::round_bf16(__uint_as_float(peak << 16) * isa::round_bf16(1.f / 6.f));
+    const uint32_t exp = ((__float_as_uint(sf) >> 16) + 127) >> 7;
+    exp_out = exp;
+    const float inv = __uint_as_float((254u - exp) << 23);
+    uint32_t packed = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float lo = isa::unpack_bf16(pairs[j], 0) * inv;
+        const float hi = isa::unpack_bf16(pairs[j], 1) * inv;
+        packed |= uint32_t(isa::fp4_pair(lo, hi)) << (8 * j);
+    }
+    return packed;
+}
+
 // Compact routing does not use the general per-expert count buffer.
 // Dispatch and waiting routed CTAs claim disjoint batches. Only finished
 // stripes count toward publication, independent of how many CTAs run.
@@ -88,7 +110,7 @@ __device__ __noinline__ void pack_batches(const uint4* input, uint32_t* x, uint8
     for (;;) {
         if (!threadIdx.x)
             claim = atomicAdd(counts, batch);
-        __syncthreads();
+        isa::sync_tsm();
         const uint32_t first = claim;
         if (first >= stripes)
             break;
@@ -99,7 +121,7 @@ __device__ __noinline__ void pack_batches(const uint4* input, uint32_t* x, uint8
                 pack_input(input, x, sf, i);
         }
         completed += min(batch, stripes - first);
-        __syncthreads();
+        isa::sync_tsm();
     }
     if (completed) {
         isa::wait_stores();
@@ -116,6 +138,28 @@ __device__ __forceinline__ void prepare_input(const Launch& p) {
     auto* local = p.peers[p.rank];
     pack_batches(reinterpret_cast<const uint4*>(p.input), reinterpret_cast<uint32_t*>(local + p.x_offset),
                  local + p.sf_offset, uint32_t(p.tokens) * (H / 256), p.route_counts);
+}
+
+// Give compute_mask's pack_input_kernel a short head start while keeping
+// publication deadlock-free even if compute_mask is temporarily saturated.
+__device__ __forceinline__ bool wait_external_pack(const Launch& p, int t) {
+    __shared__ uint32_t pack_done;
+    if (!t) {
+        const uint32_t expected = uint32_t(p.tokens) * (H / 256);
+        uint32_t done = 0;
+        for (int spins = 0; spins < 256; ++spins) {
+            if (isa::load_bypass(p.route_counts + 1) == expected) {
+                done = 1;
+                break;
+            }
+            if (spins >= 32 && isa::load_bypass(p.route_counts) == 0)
+                break;
+            isa::pause();
+        }
+        pack_done = done;
+    }
+    __syncthreads();
+    return pack_done != 0;
 }
 
 // The low three arrival bits identify the epoch. In the remaining 29
@@ -146,7 +190,7 @@ struct RoutePacket {
         return ((bits >> SlotBits) << ReturnPeerShift) | (bits & (Limit - 1));
     }
 
-    template <int Threads>
+    template <int Threads, bool SkipLargePack = false>
     __device__ static __forceinline__ RoutePacket exchange(const Launch& p, uint32_t epoch, int src,
                                                            uint32_t* sent) {
         constexpr int Peers = CompactRanks, Local = CompactExperts;
@@ -218,7 +262,8 @@ struct RoutePacket {
         // Prepare any remaining work here as well. Publication never
         // depends on another CTA starting, even with a single dispatch CU.
         if (p.input) {
-            prepare_input(p);
+            if (!SkipLargePack || p.tokens < 64 || !wait_external_pack(p, t))
+                prepare_input(p);
             if (!t) {
                 const uint32_t expected = uint32_t(p.tokens) * (H / 256);
                 while (isa::load_bypass(p.route_counts + 1) != expected)
@@ -235,9 +280,11 @@ struct RoutePacket {
             const auto* flag = header(p, p.rank).arrivals[epoch & 1u] + t;
             while (((word = isa::load_bypass(flag)) & TagMask) != tag)
                 isa::pause();
-            (void)isa::acquire(flag);
             inbox[t] = word >> TagBits;
         }
+        __syncthreads();
+        if (t == 0)
+            (void)isa::acquire(header(p, p.rank).arrivals[epoch & 1u]);
         __syncthreads();
         return {inbox[src]};
     }
@@ -469,7 +516,8 @@ __device__ __forceinline__ void compact_routes(const Launch& p, Queues& q) {
     const uint32_t epoch = owner_epoch;
     if (!epoch) {
         if (p.input) {
-            prepare_input(p);
+            if (Rows < 96 || p.tokens < 64 || !wait_external_pack(p, t))
+                prepare_input(p);
             if (!t)
                 wait_for(&q.metadata, next_epoch(p));
             __syncthreads();
@@ -479,7 +527,7 @@ __device__ __forceinline__ void compact_routes(const Launch& p, Queues& q) {
     constexpr int Team = DispatchThreads / Peers;
     const int src = t / Team;
     const auto* in = route_bank(p, p.rank, src, epoch);
-    const auto packet = RoutePacket::exchange<DispatchThreads>(p, epoch, src, sent);
+    const auto packet = RoutePacket::exchange<DispatchThreads, Rows >= 96>(p, epoch, src, sent);
     const int n = packet.size();
     // Reuse each lane's first route for both the histogram and scatter.
     const int lane_in_team = t % Team;
@@ -691,14 +739,17 @@ template <int Rows, int Threads, int Groups>
 __device__ __forceinline__ void pull_tiles(const Launch& p, Queues& q, int tiles, int blocks) {
     static_assert(Groups > 0 && Groups <= Rows);
     constexpr int Warps = Threads / 32;
-    // With one CTA per tile, CTAs can stride over tiles without claiming tickets.
+    constexpr bool CoalesceScales = (Threads == 512) && (Rows % (Warps * Groups) == 0) && (H % 128 == 0);
     __shared__ int job;
+    __shared__ __align__(16) uint16_t sf_tsm[CoalesceScales ? (H / 64) : 1][CoalesceScales ? Warps : 1];
+    const int warp = int(threadIdx.x) / 32;
+    const int lane = int(threadIdx.x) % 32;
     for (int start = blockIdx.x;; start += blocks) {
         int ticket = start;
         if constexpr (Groups > 1) {
             if (!threadIdx.x)
                 job = int(atomicAdd(&q.pull, 1u));
-            __syncthreads();
+            isa::sync_tsm();
             ticket = job;
         }
         const int tile = ticket / Groups;
@@ -706,10 +757,63 @@ __device__ __forceinline__ void pull_tiles(const Launch& p, Queues& q, int tiles
             return;
         const int rows = isa::load_bypass(&p.tiles[tile].rows);
         const int group = ticket % Groups;
-        const int first = group * Warps + int(threadIdx.x) / 32;
-        for (int row = first; row < rows; row += Warps * Groups) {
-            const uint32_t desc = isa::load_bypass(p.return_rows + tile * Rows + row);
-            pull_row<Rows>(p, tile, row, tile, desc >> ReturnPeerShift, desc & ReturnSlotMask, true);
+        const int first = group * Warps + warp;
+        if constexpr (CoalesceScales) {
+            constexpr int Vectors = H / 32, Pairs = H / 64;
+            for (int base_row = group * Warps; base_row < rows; base_row += Warps * Groups) {
+                const int row = base_row + warp;
+                if (row < rows) {
+                    const uint32_t desc = isa::load_bypass(p.return_rows + tile * Rows + row);
+                    const int src = desc >> ReturnPeerShift;
+                    const int token = int(desc & ReturnSlotMask) / TopK;
+                    const auto* peer = p.peers[src];
+                    const auto* x = reinterpret_cast<const uint4*>(peer + p.x_offset) + int64_t(token) * Vectors;
+                    auto* out = reinterpret_cast<uint4*>(p.grouped_x) + int64_t(tile * Rows + row) * Vectors;
+                    const auto* sf = reinterpret_cast<const uint32_t*>(peer + p.sf_offset) + int64_t(token) * (H / 128);
+                    uint32_t scale_words[(H / 128 + 31) / 32];
+                    #pragma unroll
+                    for (int k = 0; k < (H / 128 + 31) / 32; ++k)
+                        if (k * 32 + lane < H / 128)
+                            scale_words[k] = isa::load_bypass(sf + k * 32 + lane);
+                    uint4 data[(Vectors + 31) / 32];
+                    #pragma unroll
+                    for (int k = 0; k < (Vectors + 31) / 32; ++k)
+                        if (k * 32 + lane < Vectors) {
+                            const auto* ptr = x + k * 32 + lane;
+                            data[k] = comm::load_peer(ptr, isa::first_lane(src) == p.rank);
+                        }
+                    #pragma unroll
+                    for (int k = 0; k < (H / 128 + 31) / 32; ++k) {
+                        const int pair = k * 32 + lane;
+                        if (pair < H / 128) {
+                            const uint32_t value = scale_words[k];
+                            sf_tsm[2 * pair][warp] = uint16_t(value);
+                            sf_tsm[2 * pair + 1][warp] = uint16_t(value >> 16);
+                        }
+                    }
+                    #pragma unroll
+                    for (int k = 0; k < (Vectors + 31) / 32; ++k)
+                        if (k * 32 + lane < Vectors)
+                            isa::store_bulk(out + k * 32 + lane, data[k]);
+                }
+                isa::sync_tsm();
+                for (int idx_s = int(threadIdx.x); idx_s < Pairs * 2; idx_s += Threads) {
+                    const int pair = idx_s >> 1;
+                    const int half = idx_s & 1;
+                    const uint4 v = reinterpret_cast<const uint4*>(sf_tsm[pair])[half];
+                    auto* out_sf = reinterpret_cast<uint4*>(
+                        reinterpret_cast<uint16_t*>(p.grouped_sf) + int64_t(tile * Rows) * Pairs +
+                        int64_t(pair) * Rows + base_row);
+                    isa::store_bypass(out_sf + half, v);
+                }
+                if (base_row + Warps * Groups < rows)
+                    isa::sync_tsm();
+            }
+        } else {
+            for (int row = first; row < rows; row += Warps * Groups) {
+                const uint32_t desc = isa::load_bypass(p.return_rows + tile * Rows + row);
+                pull_row<Rows>(p, tile, row, tile, desc >> ReturnPeerShift, desc & ReturnSlotMask, true);
+            }
         }
         isa::wait_stores();
         __syncthreads();
@@ -943,6 +1047,115 @@ struct FP4Project : BlockShape<M, N, KBytes, ChunkBytes, StageCount, RowPanels> 
         Result result{};
         constexpr int Ahead = Shape::Stages - 1;
         static_assert(Ahead >= 1 && Ahead <= Shape::KGroups);
+        if constexpr (!SplitN && RowPanels >= 5 && ActivationSteps == 1) {
+            constexpr uint32_t StageBytes = sizeof(Stage);
+            constexpr uint32_t LastStage = uint32_t(Shape::Stages - 1) * StageBytes;
+            auto* storage_u8 = reinterpret_cast<uint8_t*>(storage);
+            auto issue_at = [&](int k, uint32_t stage_b, auto wait_first) {
+                auto& stage = *reinterpret_cast<Stage*>(storage_u8 + stage_b);
+                if (warp > 0 && warp <= Shape::NWarps / 2) {
+                    constexpr int words = 2 * Slices * weight_words;
+                    constexpr int width = M >= 32 && Shape::NWarps >= 4 && Shape::Chunk == 64 ? 64 : copy_width<words>;
+                    copy::WeightCopy<words, Shape::KGroups, width, true>::issue(stage.packets, b, warp - 1, k);
+                }
+                isa::schedule_boundary();
+                if (warp == 0) {
+                    if constexpr (StageReady) {
+                        static_assert(GateN == 128 || GateN == 256 || GateN == 512);
+                        constexpr int parts = GateN == 512 ? 1 : (256 / GateN) * (Shape::Chunk / 64);
+                        static_assert(32 % parts == 0);
+                        const int offset = k * (Shape::Chunk / 64) * 256 / GateN;
+                        const uint32_t bits = ((1u << parts) - 1u) << (offset & 31);
+                        if (Shape::KGroups * parts > 32 && (offset & 31) == 0)
+                            observed = 0;
+                        const uint32_t flip = -(ready_epoch & 1u);
+                        if ((observed & bits) != bits) {
+                            const uint32_t* word = ready_columns + offset / 32;
+                            while (((isa::load_bypass(word) ^ flip) & bits) != bits)
+                                isa::pause();
+                            observed = isa::load_bypass(word) ^ flip;
+                            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        }
+                    } else if constexpr (decltype(wait_first)::value) {
+                        wait_tile<false>(ready_columns, ready_epoch);
+                    }
+                    Activation::issue(stage, a, sa, rows, k);
+                }
+                isa::commit_group();
+            };
+            issue_at(0, 0u, std::bool_constant<First>{});
+            #pragma unroll
+            for (int k = 1; k < Ahead; ++k)
+                issue_at(k, uint32_t(k) * StageBytes, std::false_type{});
+            const uint32_t storage_base = isa::first_lane(uint32_t(__cvta_generic_to_shared(&(*storage)[0].a[0])));
+            const uint32_t a_base16 = isa::first_lane((storage_base + uint32_t(warp_m * RowPanels * 16 * ABytes)) >> 4);
+            const int sp = (lane >> 1) & 3;
+            const uint32_t sa_base0 = uint32_t(__cvta_generic_to_shared(&(*storage)[0].sa[0])) +
+                uint32_t(((warp_m * RowPanels + (sp < RowPanels ? sp : 0)) * 16 + (lane & 1) * 8) * sizeof(uint16_t));
+            const int hp = sp + 4 < RowPanels ? sp + 4 : 4;
+            const uint32_t sa_hi0 = uint32_t(__cvta_generic_to_shared(&(*storage)[0].sa[0])) +
+                uint32_t(((warp_m * RowPanels + hp) * 16 + (lane & 1) * 8) * sizeof(uint16_t));
+            const auto* pair_base0 = reinterpret_cast<const uint8_t*>((*storage)[0].packets + (warp_n / 2) * 2 * Slices * weight_words);
+            auto compute_at = [&](uint32_t sb) {
+                const auto* pair_base = reinterpret_cast<const uint4*>(pair_base0 + sb);
+                uint32_t csf = 0;
+                if constexpr (Compact && Slices == 2)
+                    csf = reinterpret_cast<const uint32_t*>(pair_base + 4 * Shape::BWords)[lane];
+                const uint32_t a_k16 = isa::first_lane(a_base16 + (sb >> 4));
+                #pragma unroll
+                for (int slice = 0; slice < Slices; ++slice) {
+                    const uint32_t sa_off = sb + uint32_t(slice * M * sizeof(uint16_t));
+                    const uint32_t asf = isa::load_transposed_b16_addr(sa_base0 + sa_off);
+                    const uint32_t asf_hi = isa::load_transposed_b16_addr(sa_hi0 + sa_off);
+                    const uint32_t a_sl16 = a_k16 + uint32_t((slice * 32) >> 4);
+                    uint4 av[RowPanels];
+                    #pragma unroll
+                    for (int m = 0; m < RowPanels; ++m)
+                        av[m] = isa::matrix_fragment_addr16<ABytes>(a_sl16 + uint32_t(m * 16 * ABytes / 16));
+                    const auto* packet = pair_base + (slice / 2) * 4 * weight_words;
+                    const int weight_step = (warp_n % 2) * 2 + slice % 2;
+                    uint32_t bsf = 0;
+                    const auto* sf = reinterpret_cast<const uint32_t*>(packet + 4 * Shape::BWords);
+                    if constexpr (Compact) {
+                        const uint32_t packed = Slices == 2 ? csf : sf[lane];
+                        bsf = ((packed >> (2 * weight_step)) & 0x03030303u) + origin;
+                    } else {
+                        bsf = sf[weight_step * 32 + lane];
+                    }
+                    #pragma unroll
+                    for (int n = 0; n < Shape::NPanels; ++n) {
+                        const uint4 bv = packet[weight_step * Shape::BWords + n * 32 + lane];
+                        #pragma unroll
+                        for (int m = 0; m < RowPanels; ++m)
+                            Atom::fma(result.block[m][n], av[m], bv, m < 4 ? asf : asf_hi, bsf, m & 3, n);
+                    }
+                }
+            };
+            uint32_t c_stage = 0u;
+            uint32_t i_stage = uint32_t(Ahead % Shape::Stages) * StageBytes;
+            #pragma unroll 1
+            for (int k = 0; k < Shape::KGroups - Ahead; ++k) {
+                isa::wait_group<Ahead - 1>();
+                __syncthreads();
+                issue_at(k + Ahead, i_stage, std::false_type{});
+                i_stage = (i_stage == LastStage) ? 0u : i_stage + StageBytes;
+                compute_at(c_stage);
+                c_stage = (c_stage == LastStage) ? 0u : c_stage + StageBytes;
+                isa::schedule_boundary();
+            }
+            #pragma unroll 1
+            for (int k = Shape::KGroups - Ahead; k < Shape::KGroups; ++k) {
+                if (k + Ahead <= Shape::KGroups)
+                    isa::wait_group<Ahead - 1>();
+                else
+                    isa::wait_all();
+                __syncthreads();
+                compute_at(c_stage);
+                c_stage = (c_stage == LastStage) ? 0u : c_stage + StageBytes;
+                isa::schedule_boundary();
+            }
+            return result;
+        } else {
         #pragma unroll
         for (int k = 0; k < Ahead; ++k)
             issue(k, slot_for(k));
@@ -1047,6 +1260,7 @@ struct FP4Project : BlockShape<M, N, KBytes, ChunkBytes, StageCount, RowPanels> 
             isa::schedule_boundary();
         }
         return result;
+        }
     }
 };
 
@@ -1055,30 +1269,29 @@ struct FP4Project : BlockShape<M, N, KBytes, ChunkBytes, StageCount, RowPanels> 
 // Routed and shared compute
 template <int Rows>
 struct TileGeometry {
+    static constexpr bool TallWide160 = Rows == 192 && CanOrderExperts;
+    static constexpr int TileMVal = TallWide160 ? 160 : Rows;
     // Two N128 gate tasks produce one K128 activation fragment.
     // An N512 gate task produces two fragments at once.
     static constexpr int N = tile_n<Rows>;
-    // Keep M128 at three stages to preserve routed CTA residency.
+    // Keep M128 and M160 at three stages to preserve routed CTA residency.
     static constexpr int Stages = N == 512 ? 3 :
                                   Rows == 96 ? 4 :
                                   (!DeepPipeline || Rows >= 128) ? 3 : Rows == 16 ? 5 : 4;
     // Keep eight warps for M32 with either N256 or N512.
     // M48 and M64 use four warps, one per N64 column stripe.
-    // Four M warps on M192 keep each lane at 96 FP32 accumulators
-    // and let all three M16 panels share one transposed scale load.
+    // M160 uses two M warps with five M16 panels each on N256.
     static constexpr int Panels = (Rows == 48 || Rows == 64) ? Rows / 16 :
-                                  N == 512 ? 2 : Rows <= 32 ? 1 : Rows == 192 ? 3 : Rows / 32;
+                                  N == 512 ? 2 : Rows <= 32 ? 1 :
+                                  TallWide160 ? 5 : Rows == 192 ? 3 : Rows / 32;
     static constexpr int Chunk = 64;
-    // A tall gate shares one weight packet across up to 192 rows.
-    // Its two W2 row ranges each use twice the gate's column width.
-    static constexpr bool SplitDown = Rows == 192 && CanOrderExperts;
-    static constexpr int DownN = SplitDown ? 2 * N : N;
+    static constexpr bool SplitDown = false;
+    static constexpr int DownN = N;
     static constexpr bool PairA = (Rows == 32 || Rows == 48) && Stages == 3;
-    static constexpr int GateSteps = SplitDown || (PairA && (H / 2 / Chunk) % 2 == 0) ? 2 : 1;
-    static constexpr int DownSteps = !SplitDown && PairA && (I / 2 / Chunk) % 2 == 0 ? 2 : 1;
-    using Gate = mma::FP4Project<Rows, N, H / 2, Chunk, Stages, Panels, Rows, false, GateSteps>;
-    using Down = mma::FP4Project<SplitDown ? 128 : Rows, DownN, I / 2, Chunk, Stages, SplitDown ? 4 : Panels,
-                                 SplitDown ? 128 : Rows, false, DownSteps>;
+    static constexpr int GateSteps = PairA && (H / 2 / Chunk) % 2 == 0 ? 2 : 1;
+    static constexpr int DownSteps = PairA && (I / 2 / Chunk) % 2 == 0 ? 2 : 1;
+    using Gate = mma::FP4Project<TileMVal, N, H / 2, Chunk, Stages, Panels, TileMVal, false, GateSteps>;
+    using Down = mma::FP4Project<TileMVal, DownN, I / 2, Chunk, Stages, Panels, TileMVal, false, DownSteps>;
     static constexpr int Threads = Gate::Threads;
     static constexpr int Bytes = std::max(Gate::ScratchBytes, Down::ScratchBytes);
 };
@@ -1109,6 +1322,7 @@ using SharedPlan = std::conditional_t<Rows == 16, SharedGeometry<32, 128, 2, 4, 
 using ShortShared = SharedGeometry<64, 256, 2, 3, 1>;
 using TallShared = SharedGeometry<192, 128, 4, 3, 1>;
 using PairedShared = SharedGeometry<256, 128, 4, 4, 2>;
+using PairedShared3 = SharedGeometry<256, 128, 4, 3, 1>;
 
 template <int Height, bool First, int ProjectRows = slot_rows<Height>>
 __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, uint8_t* memory, int rows, int row_offset = 0) {
@@ -1121,7 +1335,7 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
     // remaining warps issue loads. Use three stages for M144 with SE,
     // retaining the paired M128 loads. The routed-only pipeline uses
     // four single-step stages for both shapes.
-    constexpr bool SingleStep = TallRoutedGate && Height == 192 && use_gate_shape &&
+    constexpr bool SingleStep = G::SplitDown && TallRoutedGate && Height == 192 && use_gate_shape &&
                                 (ProjectRows == 144 || (ProjectRows == 128 && DeepPipeline));
     constexpr int Panels = ProjectRows == 144 ? 3 :
                            ProjectRows / (16 * (use_gate_shape ? G::Gate::MWarps : G::Down::MWarps));
@@ -1367,6 +1581,10 @@ __device__ __forceinline__ void project_live_rows(const Launch& p, int idx, int 
         if (live <= 96)
             return project_tile<Height, false, 96>(p, idx, col, memory, live, offset);
         return project_tile<Height, false, 128>(p, idx, col, memory, live, offset);
+    } else if constexpr (TileGeometry<Height>::TallWide160) {
+        if (rows <= 128)
+            return project_tile<Height, First, 128>(p, idx, col, memory, rows);
+        return project_tile<Height, First, 160>(p, idx, col, memory, rows);
     } else {
         if constexpr (Height == 128) {
             if (rows > SmallRows && rows <= 64)
@@ -1382,7 +1600,9 @@ __device__ __forceinline__ void project_live_rows(const Launch& p, int idx, int 
 }
 
 template <int Height, bool Assist, bool OrderExperts, bool SkipPack>
-__device__ __forceinline__ void compute_queue(const Launch& p, int workers) {
+__device__ __forceinline__ void compute_queue(const Launch& p, int workers_arg) {
+    const bool entry_acq = workers_arg < 0;
+    const int workers = workers_arg & 0x7fffffff;
     constexpr int Rows = slot_rows<Height>;
     constexpr int L1 = 2 * I / tile_n<Height>, L2 = H / tile_n<Height>;
     extern __shared__ __align__(128) uint8_t memory[];
@@ -1395,10 +1615,13 @@ __device__ __forceinline__ void compute_queue(const Launch& p, int workers) {
             prepare_input(p);
     }
     if (!threadIdx.x) {
-        if constexpr (SkipPack)
+        if constexpr (SkipPack) {
+            if (entry_acq)
+                (void)isa::acquire_device(&q.metadata);
             mma::wait_tile<false>(&q.metadata, next_epoch(p));
-        else
+        } else {
             wait_for(&q.metadata, next_epoch(p));
+        }
         plan = schedule<Height, OrderExperts>(p, q, workers);
     }
     __syncthreads();
@@ -1426,7 +1649,7 @@ __device__ __forceinline__ void compute_queue(const Launch& p, int workers) {
     // Space out W2 claims to keep neighboring W1 columns together. A
     // wrapping queue still alternates every eligible claim to retire slots.
     using Gate = typename TileGeometry<Height>::Gate;
-    constexpr uint32_t down_mask = TileGeometry<Height>::SplitDown || (Height == 48 && CompactExperts >= 24) ? 3u :
+    constexpr uint32_t down_mask = TileGeometry<Height>::SplitDown || TileGeometry<Height>::TallWide160 || (Height == 48 && CompactExperts >= 24) ? 3u :
                                    Gate::MPanels == 4 && Gate::MWarps > 1 ? (FewExperts ? 7u : 3u) : 1u;
     auto publish = [&](int job) {
         if (!threadIdx.x) {
@@ -1526,6 +1749,77 @@ __global__ __launch_bounds__(TileGeometry<Height>::Threads, 1) void compute(Laun
     compute_queue<Height, Assist, OrderExperts, SkipPack>(p, workers);
 }
 
+__global__ void pack_input_kernel(Launch p) {
+    trace_unit(p, 1);
+    auto* local = p.peers[p.rank];
+    const auto* input = reinterpret_cast<const uint4*>(p.input);
+    auto* x = reinterpret_cast<uint32_t*>(local + p.x_offset);
+    auto* sf_out = local + p.sf_offset;
+    const uint32_t stripes = uint32_t(p.tokens) * (H / 256);
+    auto* counts = p.route_counts;
+    constexpr uint32_t Passes = 4;
+    constexpr uint32_t Warps = 8;
+    const uint32_t warp = threadIdx.x / 32;
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t batch = Warps * Passes;
+    __shared__ uint32_t claim;
+    __shared__ __align__(16) uint32_t tsm_in[Warps][4][32];
+    __shared__ __align__(16) uint8_t tsm_sf[Warps][Passes][8];
+    uint32_t completed = 0;
+    for (;;) {
+        if (!threadIdx.x)
+            claim = atomicAdd(counts, batch);
+        isa::sync_tsm();
+        const uint32_t first = claim;
+        if (first >= stripes)
+            break;
+        const uint32_t s0 = first + warp * Passes;
+        if (s0 + Passes <= stripes) {
+            uint4 vs[Passes];
+            #pragma unroll
+            for (uint32_t j = 0; j < Passes; ++j)
+                vs[j] = isa::load_bulk(input + int64_t(s0 + j) * 32 + lane);
+            isa::wait_loads();
+            uint32_t pk[Passes];
+            #pragma unroll
+            for (uint32_t j = 0; j < Passes; ++j) {
+                tsm_in[warp][0][lane] = vs[j].x;
+                tsm_in[warp][1][lane] = vs[j].y;
+                tsm_in[warp][2][lane] = vs[j].z;
+                tsm_in[warp][3][lane] = vs[j].w;
+                __syncwarp();
+                const uint4 lin_v = reinterpret_cast<const uint4*>(tsm_in[warp])[lane];
+                uint32_t exp_j = 0;
+                pk[j] = quant_linear_u4(lin_v, exp_j);
+                if ((lane & 3) == 0)
+                    tsm_sf[warp][j][lane >> 2] = uint8_t(exp_j);
+                __syncwarp();
+            }
+            isa::store_bulk(reinterpret_cast<uint4*>(x + int64_t(s0) * 32) + lane,
+                            make_uint4(pk[0], pk[1], pk[2], pk[3]));
+            if (lane < 8)
+                isa::store_bypass(reinterpret_cast<uint32_t*>(sf_out + int64_t(s0) * 8) + lane,
+                                  reinterpret_cast<const uint32_t*>(tsm_sf[warp])[lane]);
+        } else {
+            for (uint32_t j = 0; j < Passes; ++j) {
+                if (s0 + j < stripes)
+                    pack_input(input, x, sf_out, s0 + j);
+            }
+        }
+        completed += min(batch, stripes - first);
+        isa::sync_tsm();
+    }
+    if (completed) {
+        isa::wait_stores();
+        __syncwarp();
+        if (lane == 0)
+            isa::fence_system_uncached();
+        __syncthreads();
+        if (!threadIdx.x)
+            atomicAdd(counts + 1, completed);
+    }
+}
+
 // All local kernels have retired at this join. Publish even from ranks with
 // no tokens. Each output group acquires only the peers named by its slots.
 template <int Threads, bool FullToken = false, bool PrefetchShared = false>
@@ -1541,9 +1835,11 @@ __global__ void finalize(Launch p) {
         if (__ballot_sync(0xffffffffu, owner)) {
             // All producers and late claims have retired at the stream join.
             if (p.input && compact_routes_enabled(p) && lane < 2)
-                p.route_counts[lane] = 0;
-            if (p.shared_x && lane < 2)
-                q.se_gate_done[lane] = q.se_quant_done[lane] = 0;
+                isa::store_bypass(p.route_counts + lane, 0u);
+            if (p.shared_x && lane < 2) {
+                isa::store_bypass(q.se_gate_done + lane, 0u);
+                isa::store_bypass(q.se_quant_done + lane, 0u);
+            }
             for (int peer = lane; peer < p.ranks; peer += 32)
                 comm::publish_epoch(header(p, peer).outputs_ready + p.rank, epoch);
         }
@@ -1655,11 +1951,9 @@ constexpr int GridIndex = Rows == 16 ? 0 : Rows == 32 ? 1 : Rows == 48 ? 2 :
                           Rows == 64 ? 3 : Rows == 96 ? 4 : Rows == 128 ? 5 : 6;
 
 // Dense M96 uses M256 directly above 128 tokens on one dispatch CE.
-// The tall routed window ends at 152 tokens, so its SE never needs M256.
 constexpr bool CanPairShared = CanOrderExperts && SP_MOE_DISPATCH_CES == 1;
 template <int Rows>
-constexpr bool UsePairedShared = CanPairShared && (Rows == 96 || Rows == 128 ||
-                                                  (Rows == 192 && !TallRoutedGate));
+constexpr bool UsePairedShared = CanPairShared && Rows >= 96;
 template <int Rows>
 constexpr bool UseTallShared = CanOrderExperts && ((Rows == 96 && !(CanPairShared && DenseM96)) ||
                                                    Rows == 128 || (Rows == 192 && TallRoutedGate));
@@ -1712,7 +2006,16 @@ inline hggcError_t configure(const Partition& part, FP4BlockBudget& budget) {
                 return err;
         }
         auto main = reinterpret_cast<const void*>(compute<Rows, false, OrderExperts>);
-        return configure_role(main, part.compute_mask, part.compute_units, G::Threads, G::Bytes, budget.routed);
+        if (auto err = configure_role(main, part.compute_mask, part.compute_units, G::Threads, G::Bytes, budget.routed);
+            err != hggcSuccess)
+            return err;
+        if constexpr (CompactDecode && Rows >= 96) {
+            auto refill_k = reinterpret_cast<const void*>(compute<Rows, false, OrderExperts, true>);
+            if (auto err = configure_role(refill_k, part.compute_mask, part.compute_units, G::Threads, G::Bytes, budget.routed);
+                err != hggcSuccess)
+                return err;
+        }
+        return hggcSuccess;
     };
     // Ordered M192 launches always use long-first.
     if constexpr (Rows != 192 || !CanOrderExperts) {
@@ -1744,8 +2047,13 @@ inline hggcError_t configure(const Partition& part, FP4BlockBudget& budget) {
     if constexpr (Rows == 48 || (FewExperts && Rows == 64))
         return configure_shared(SharedPlan<16>{});
     if constexpr (UsePairedShared<Rows>) {
-        if (auto err = configure_shared(PairedShared{}); err != hggcSuccess)
-            return err;
+        if constexpr (G::TallWide160) {
+            if (auto err = configure_shared(PairedShared3{}); err != hggcSuccess)
+                return err;
+        } else {
+            if (auto err = configure_shared(PairedShared{}); err != hggcSuccess)
+                return err;
+        }
     }
     if constexpr (UseTallShared<Rows>)
         return configure_shared(TallShared{});
@@ -1760,6 +2068,10 @@ inline hggcError_t configure_all(FP4GridConfig& grids, int show) {
         return err;
     grids.dispatch_units = part.dispatch_units;
     grids.compute_units = part.compute_units;
+    if constexpr (CompactDecode) {
+        if (auto err = bind(reinterpret_cast<const void*>(pack_input_kernel), part.compute_mask); err != hggcSuccess)
+            return err;
+    }
     if (auto err = configure<16>(part, grids.tiles[0]); err != hggcSuccess)
         return err;
     if (auto err = configure<32>(part, grids.tiles[1]); err != hggcSuccess)
@@ -1841,9 +2153,9 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
     } else if constexpr (SP_MOE_DISPATCH_CES == 1 && S::M == 128 && (Rows == 128 || tall_gate)) {
         // Leave room for routed work. One SE tile can share two passes
         // across a short expert list. Two teams target three gate passes.
-        if (FewExperts && compact && teams == 1)
+        if (FewExperts && compact && teams == 1 && !G::TallWide160)
             width = (width + 1) / 2;
-        else if (compact && teams == 2)
+        else if (compact && teams == 2 && !G::TallWide160)
             width = std::min(width, (gates * tiles + 3 * teams - 1) / (3 * teams));
     } else if constexpr (Rows == 32 && S::M == ShortShared::M) {
         // Estimate one routed tile per local expert. On a long queue,
@@ -1860,11 +2172,8 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
         // A short M48 batch needs only half a grid. On a single CE,
         // M32 and non-SE M48 otherwise use three pull CTAs per unit.
         const bool limited = Rows <= 48 || (has_se && Order == ExpertOrder::ShortFirst);
-        // An SE-capable workspace uses nine groups. With the deep pipeline,
-        // a ninth CTA can start the next slot below 128 local tokens.
-        const bool extra_pull = tall_gate && (!DeepPipeline || p.tokens < short_rows<192>);
-        const int pulls = extra_pull ? CompactDispatchBlocks + 1 :
-                          DenseM96 && Order == ExpertOrder::ShortFirst && !has_se ? CompactDispatchBlocks - 1 :
+        // One CTA per pull group covers an entire tall routed slot in two passes.
+        const int pulls = G::TallWide160 ? 3 * p.options.grids.dispatch_units :
                           Rows == 48 && p.tokens <= S::M / 2 ? CompactDispatchBlocks / 2 :
                           (SP_MOE_DISPATCH_CES == 1 && (Rows == 32 || (Rows == 48 && !has_se)))
                               ? 3 * p.options.grids.dispatch_units :
@@ -1882,6 +2191,22 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
     }
     if (auto err = hggcGetLastError(); err != hggcSuccess)
         return err;
+    if constexpr (CompactDecode && Rows >= 96) {
+        if (p.input && compact && p.tokens >= 64) {
+            const int batches = int((uint32_t(p.tokens) * (H / 256) + 31u) / 32u);
+            const int pblocks = std::min(batches, std::max(1, workers));
+            pack_input_kernel<<<pblocks, 256, 0, side>>>(p);
+            if (auto err = hggcGetLastError(); err != hggcSuccess)
+                return err;
+            compute<Rows, false, OrderExperts, true><<<workers, G::Threads, G::Bytes, side>>>(p, workers | int(1u << 31));
+        } else {
+            compute<Rows, false, OrderExperts><<<workers, G::Threads, G::Bytes, side>>>(p, workers);
+        }
+    } else {
+        compute<Rows, false, OrderExperts><<<workers, G::Threads, G::Bytes, side>>>(p, workers);
+    }
+    if (auto err = hggcGetLastError(); err != hggcSuccess)
+        return err;
     if (has_se) {
         if (auto err = hggcStreamWaitEvent(p.options.shared_stream, start, 0); err != hggcSuccess)
             return err;
@@ -1895,10 +2220,10 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
             shared_kernel<S><<<dense, S::Threads, S::Bytes, p.options.shared_stream>>>(p, teams);
             if (auto err = hggcGetLastError(); err != hggcSuccess)
                 return err;
-            // The shared expert typically finishes late on this tall schedule.
-            // Let the resident CTAs drain W2 without a late refill launch.
-            if constexpr (!FusedTall) {
-                compute<Rows, false, OrderExperts><<<dense, G::Threads, G::Bytes, p.options.shared_stream>>>(p, workers);
+            if constexpr (!G::SplitDown || !FusedTall) {
+                constexpr bool skip_refill_pack = CompactDecode && Rows >= 96;
+                compute<Rows, false, OrderExperts, skip_refill_pack><<<dense, G::Threads, G::Bytes, p.options.shared_stream>>>(
+                    p, skip_refill_pack ? (workers | int(1u << 31)) : workers);
                 if (auto err = hggcGetLastError(); err != hggcSuccess)
                     return err;
             }
@@ -1906,18 +2231,13 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
         if (auto err = hggcEventRecord(p.options.shared_done, p.options.shared_stream); err != hggcSuccess)
             return err;
     }
-    compute<Rows, false, OrderExperts><<<workers, G::Threads, G::Bytes, side>>>(p, workers);
-    if (auto err = hggcGetLastError(); err != hggcSuccess)
-        return err;
     int helper_blocks = 0;
     if constexpr (CompactDecode) {
         // When one down-projection tile per expert fits in two waves,
         // a full refill grid mostly contends for the last few tickets.
         const bool short_queue = Rows == 16 && CompactExperts * (H / G::N) <= 2 * budget.routed;
         const int resident = short_queue ? std::min(budget.helper, 2 * CompactDispatchBlocks) : budget.helper;
-        // Keep enough helpers to reuse the dispatch partition after the pulls.
-        const int refill = parallel_dispatch ? CompactDispatchBlocks : 0;
-        helper_blocks = std::max(resident, narrow_dispatch ? 20 : refill);
+        helper_blocks = narrow_dispatch ? std::max(resident, 20) : resident;
         compute<Rows, true, OrderExperts><<<helper_blocks, G::Threads, G::Bytes, stream>>>(p, workers);
         if (auto err = hggcGetLastError(); err != hggcSuccess)
             return err;
@@ -2038,8 +2358,12 @@ inline hggcError_t launch(const Launch& p, hggcStream_t stream, hggcStream_t sid
                         return launch_roles<192, ExpertOrder::LongFirst, TallShared>(p, stream, side, start, done);
                 }
                 if constexpr (UsePairedShared<192>) {
-                    if (p.shared_x && p.tokens > TallShared::M && p.tokens <= PairedShared::M)
-                        return launch_roles<192, ExpertOrder::LongFirst, PairedShared>(p, stream, side, start, done);
+                    if (p.shared_x && p.tokens > TallShared::M && p.tokens <= PairedShared::M) {
+                        if constexpr (TileGeometry<192>::TallWide160)
+                            return launch_roles<192, ExpertOrder::LongFirst, PairedShared3>(p, stream, side, start, done);
+                        else
+                            return launch_roles<192, ExpertOrder::LongFirst, PairedShared>(p, stream, side, start, done);
+                    }
                 }
                 return launch_roles<192, ExpertOrder::LongFirst>(p, stream, side, start, done);
             } else {

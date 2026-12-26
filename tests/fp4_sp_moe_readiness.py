@@ -21,21 +21,22 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, workspace):
     if (experts, topk) == (384, 6):
         height = {
             (8, 128): 32, (8, 256): 48, (16, 128): 48, (16, 256): 96,
-            (32, 128): 96, (32, 256): 192, (64, 64): 96, (64, 256): 96,
+            (32, 128): 96, (32, 256): 160, (64, 64): 96,
+            (64, 256): 160 if workspace.dispatch_ces == 1 else 96,
         }.get((ranks, tokens))
         # EP32 keeps the M96 routed pitch when SE switches to a larger tile.
         if ranks == 32 and 128 < tokens <= 160:
             height = 96
-    if ranks in (8, 64) and local == topk == 6 and 120 <= tokens <= 152 and workspace.dispatch_ces == 1:
-        height = 192
+    if ranks in (8, 64) and local == topk == 6 and tokens >= 120 and workspace.dispatch_ces == 1:
+        height = 160
     if experts == 384:
         yield 'rank_zero', variants, height
-    if local == topk == 6 and height == 192 and tokens == 128:
+    if local == topk == 6 and height == 160 and tokens == 128:
         # Every token visits all six experts on its destination rank. Send
         # the surplus to rank one to put a chosen tail in a reused slot.
         full = (tokens * ranks - 144) // height
         if (full + 1) * local <= workspace._ring_rows // height:
-            raise AssertionError('M192 readiness requires a reused slot')
+            raise AssertionError('Tall-slot readiness requires a reused slot')
         # The regular EP64 rank_zero case already ends with 128 live rows.
         tails = [('m144_wrap', (129, 144))]
         if ranks == 8:
@@ -69,7 +70,7 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, workspace):
                     counts = slot.new_tensor([1, 15, 31, 32, 33, peak + v])
                     ids = (peer + (row >= counts)) * local + slot
                 inputs.append((x, None, ids.contiguous(), weights, dense))
-            yield f'm192_peak_{peak}', inputs, 192
+            yield f'm192_peak_{peak}', inputs, 160
     if (ranks, tokens) in ((32, 128), (64, 64)) and (experts, topk) == (384, 6):
         # Each expert fits one M96 tile.
         height = 96
@@ -81,8 +82,8 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, workspace):
             edges_a = [1, 16, 17, 32, 33, 96, 96, 96, 96, 96, 96, 93]
             edges_b = [47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 1]
         cases = [('m96_even', (even, even)), ('m96_edges', (edges_a, edges_b))]
-    elif ranks == 64 and height == 192 and tokens in (123, 124, 127, 128, 129):
-        # Alternate six single-slot experts with a spill across the M192 boundary.
+    elif ranks == 64 and height == 160 and tokens in (123, 124, 127, 128, 129):
+        # Alternate six single-slot experts with a spill across the M160 boundary.
         # Keep the 193-row spill and adjust one expert per input so that
         # both distributions have exactly tokens * topk routes.
         trim = (128 - tokens) * topk
@@ -114,23 +115,18 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, workspace):
 def _expected_dispatch(workspace, tokens, height):
     # Predict (stripe groups, CTAs) for the DSV4.1-Flash readiness cases.
     # The device trace must not supply the expected number of exit tickets.
-    local = workspace.layout.local_experts
     shared = workspace.num_shared_experts
+    if height == 160:
+        return 5, 3 * workspace._plan.dispatch_units
     if height == 192:
-        if local == workspace.num_topk and workspace.dispatch_ces == 1:
-            if shared:
-                return 9, 9
-            return 8, 9 if tokens < 128 else 8
         return 6, 8
     groups = height // 16
     if height == 48 and tokens <= 64:
         return groups, 4
     if workspace.dispatch_ces == 1 and (height == 32 or (height == 48 and not shared)):
         return groups, 3 * workspace._plan.dispatch_units
-    if height <= 48 or (height == 96 and tokens <= 128 and shared):
+    if height <= 48:
         return groups, min(8, 2 * workspace._plan.dispatch_units)
-    if height == 96 and tokens <= 128 and 8 < local <= 2 * workspace.num_topk:
-        return groups, 7
     return groups, 8
 
 

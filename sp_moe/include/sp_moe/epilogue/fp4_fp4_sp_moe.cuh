@@ -248,6 +248,8 @@ __device__ __forceinline__ void activate_staged(const Launch& p, const mma::Accu
             if (sub == 0)
                 sf_s[((warp_n / 2) * ProjectRows + row) * 2 + (warp_n & 1)] = uint8_t(exponent);
         }
+        if constexpr (Project::MPanels >= 5)
+            isa::schedule_boundary();
     }
     isa::sync_tsm();
     constexpr int RowU4 = Project::NWarps;
@@ -263,10 +265,30 @@ __device__ __forceinline__ void activate_staged(const Launch& p, const mma::Accu
     }
     const auto* sf_u16 = reinterpret_cast<const uint16_t*>(sf_s);
     auto* sf_dst = reinterpret_cast<uint16_t*>(p.mid_sf) + int64_t(base) * (I / 64) + int64_t(col * Pairs) * Rows;
-    #pragma unroll
-    for (int pair = 0; pair < Pairs; ++pair) {
-        for (int r = tid; r < rows; r += Project::Threads)
-            isa::store_bypass(sf_dst + int64_t(pair) * Rows + r, sf_u16[pair * ProjectRows + r]);
+    if constexpr (Rows % 8 == 0 && ProjectRows % 8 == 0) {
+        const int vecs = rows / 8;
+        const int total_sf_u4 = Pairs * vecs;
+        for (int i = tid; i < total_sf_u4; i += Project::Threads) {
+            const int pair = i / vecs;
+            const int v = i % vecs;
+            const uint4 val = reinterpret_cast<const uint4*>(sf_u16 + pair * ProjectRows)[v];
+            isa::store_bypass(reinterpret_cast<uint4*>(sf_dst + int64_t(pair) * Rows) + v, val);
+        }
+        const int tail_start = vecs * 8;
+        if (tail_start < rows) {
+            const int rem = rows - tail_start;
+            for (int i = tid; i < Pairs * rem; i += Project::Threads) {
+                const int pair = i / rem;
+                const int r = tail_start + i % rem;
+                isa::store_bypass(sf_dst + int64_t(pair) * Rows + r, sf_u16[pair * ProjectRows + r]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int pair = 0; pair < Pairs; ++pair) {
+            for (int r = tid; r < rows; r += Project::Threads)
+                isa::store_bypass(sf_dst + int64_t(pair) * Rows + r, sf_u16[pair * ProjectRows + r]);
+        }
     }
 }
 
@@ -305,6 +327,8 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
                 lane_values[0] = packed.first;
                 lane_values[1] = packed.second;
             }
+            if constexpr (Project::MPanels >= 5)
+                isa::schedule_boundary();
         }
     }
     isa::sync_tsm();

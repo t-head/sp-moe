@@ -56,6 +56,9 @@ __device__ __forceinline__ int first_tile_rows(int count, int tiles) {
                 return 64;
             return shorter;
         }
+    } else if constexpr (Rows == 160) {
+        if (count > 160 && count <= 256)
+            return 128;
     }
     return Rows;
 }
@@ -67,21 +70,21 @@ __host__ __device__ __forceinline__ bool compact_routes_enabled(const Launch& p)
 // A low local token count does not bound the number of remote rows.
 // Keep narrow N128 tasks and share each weight load across a taller slot.
 template <int Height>
-constexpr int slot_rows = Height == 16 && CompactDecode ? (CompactExperts > 32 ? 48 : 64) : Height;
+constexpr int slot_rows = Height == 16 && CompactDecode ? (CompactExperts > 32 ? 48 : 64) :
+                          Height == 192 && CanOrderExperts ? 160 : Height;
 
 template <int Rows>
-constexpr int tile_n = Rows == 16 || Rows == 192 ? 128 :
+constexpr int tile_n = Rows == 16 || (Rows == 192 && !CanOrderExperts) ? 128 :
                        Rows == 32 && !DeepPipeline && H % 512 == 0 && (2 * I) % 512 == 0 ? 512 : 256;
 
 // Size each slot for the narrowest W1 task.
 constexpr int MaskWords = (I / 64 + 31) / 32;
 
-// Each 512-thread CTA moves up to 16 rows per pass. The tall gate covers
-// 128 rows with the deep pipeline and 144 with an SE-capable workspace.
+// A 512-thread CTA moves 16 rows per pass. Divide M48 and M96
+// into single-pass stripes. M128 and M160/M192 use up to two passes per group.
 template <int Rows>
 constexpr int PullGroups = Rows == 32 ? 2 : Rows == 48 ? 3 :
-                           Rows == 192 && TallRoutedGate ? (DeepPipeline ? 8 : 9) :
-                           (Rows == 96 || (Rows == 192 && CanOrderExperts)) ? 6 :
+                           Rows == 96 ? 6 : (Rows == 192 && CanOrderExperts) ? 5 :
                            (Rows == 64 || Rows == 128) ? 4 : 0;
 
 // W1 and W2 always have separate queues. The lead controls the first W2 claim.
@@ -163,8 +166,8 @@ inline int routed_rows(const Launch& p) {
             if (rows <= 48) return 64;
             if constexpr (TallRoutedGate) {
                 // Near M128, skew often forces another weight load. Switch half
-                // a panel early and leave 40 rows of slack before M192 spills.
-                if (rows >= 120 && rows <= 152)
+                // a panel early into M160xN256 slots (splitting (160, 256] into two M128s).
+                if (rows >= 120)
                     return 192;
             }
             // Allow a quarter-panel of skew near the limit of two short M96

@@ -15,8 +15,26 @@ __device__ __forceinline__ uint4 matrix_fragment(const uint8_t* src) {
     return result;
 }
 
+template <int Chunk>
+__device__ __forceinline__ uint4 matrix_fragment_addr16(uint32_t addr16) {
+    const uint64_t address = uint64_t(addr16);
+    uint4 result;
+    asm volatile("ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x4.b16 "
+                 "{%0,%1,%2,%3}, [%4], %5, %6, %7;"
+                 : "=r"(result.x), "=r"(result.y), "=r"(result.z), "=r"(result.w)
+                 : "l"(address), "r"(1), "r"(Chunk / 2), "r"(Chunk == 128 ? 0 : 1) : "memory");
+    return result;
+}
+
 __device__ __forceinline__ uint32_t load_transposed_b16(const uint16_t* src) {
     const uint32_t addr = __cvta_generic_to_shared(src);
+    uint32_t result;
+    asm volatile("ppu.tc02.ldmatrix.sync.aligned.x1.trans.m8n8.shared.b16 {%0}, [%1];"
+                 : "=r"(result) : "r"(addr) : "memory");
+    return result;
+}
+
+__device__ __forceinline__ uint32_t load_transposed_b16_addr(uint32_t addr) {
     uint32_t result;
     asm volatile("ppu.tc02.ldmatrix.sync.aligned.x1.trans.m8n8.shared.b16 {%0}, [%1];"
                  : "=r"(result) : "r"(addr) : "memory");
