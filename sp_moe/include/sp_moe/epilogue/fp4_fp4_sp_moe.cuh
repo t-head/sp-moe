@@ -175,9 +175,7 @@ __device__ __forceinline__ void activate(const Launch& p, const mma::Accumulator
             for (int i = 0; i < 4; ++i)
                 bytes |= uint32_t(isa::fp4_pair(values[2 * i] * inv, values[2 * i + 1] * inv)) << (i * 8);
             const uint32_t a = __shfl_xor_sync(0xffffffff, bytes, 1, 4);
-            const uint32_t even = __byte_perm(bytes, a,(sub & 1) ? 0x2604 : 0x6240);
-            const uint32_t odd = __byte_perm(bytes, a,(sub & 1) ? 0x3715 : 0x7351);
-            const uint32_t col = (sub & 1) ? odd : even;
+            const uint32_t col = __byte_perm(bytes, a, (sub & 1) ? 0x3715 : 0x6240);
             const uint32_t other = __shfl_xor_sync(0xffffffff, col, 2, 4);
             const uint32_t packed = __byte_perm(col, other, sub < 2 ? 0x5410 : 0x3276);
             isa::store_bypass(reinterpret_cast<uint32_t*>(out) + sub, packed);
@@ -347,7 +345,7 @@ __device__ __forceinline__ void quantize_shared_row(const Launch& p, int row) {
 }
 
 // Weight the BF16 returns in top-k order, then round before adding the shared expert.
-template <int BlockThreads, bool OneToken>
+template <int BlockThreads, bool OneToken, bool FullToken = false>
 __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoch) {
     if (p.tokens <= 0)
         return;
@@ -358,7 +356,8 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
     const int warp = tid / 32;
     const int lane = tid % 32;
     const int total_chunks = p.tokens * ChunksPerRow;
-    const int first_idx = int(blockIdx.x) * WarpsPerBlock + warp;
+    const int first_idx = FullToken ? int(blockIdx.x) * ChunksPerRow + warp
+                                    : int(blockIdx.x) * WarpsPerBlock + warp;
     if (first_idx >= total_chunks)
         return;
 
@@ -509,7 +508,44 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         isa::wait_loads();
         reduce_and_store(cur_idx, route_weights, cur_valid, buf, s0);
     };
-    if constexpr (OneToken) {
+    if constexpr (FullToken) {
+        static_assert(ChunksPerRow % WarpsPerBlock == 0);
+        constexpr int Passes = ChunksPerRow / WarpsPerBlock;
+        for (int token = int(blockIdx.x); token < p.tokens; token += int(gridDim.x)) {
+            const int base_idx = token * ChunksPerRow + warp;
+            float route_weights[TopK];
+            #pragma unroll
+            for (int slot = 0; slot < TopK; ++slot)
+                route_weights[slot] = weights[int64_t(token) * TopK + slot];
+            const uint32_t cur_valid = get_valid(base_idx);
+            uint4 buf[2][TopK];
+            uint4 s[2];
+            issue_loads(base_idx, cur_valid, buf[0], s[0]);
+            if (Passes > 1 && cur_valid == DenseMask) {
+                issue_loads(base_idx + WarpsPerBlock, cur_valid, buf[1], s[1]);
+                #pragma unroll
+                for (int pass = 0; pass < Passes; ++pass) {
+                    const int cur = pass & 1;
+                    if (pass + 1 < Passes)
+                        has_shared ? isa::wait_loads(TopK + 1) : isa::wait_loads(TopK);
+                    else
+                        isa::wait_loads(0);
+                    reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
+                    if (pass + 2 < Passes)
+                        issue_loads(base_idx + (pass + 2) * WarpsPerBlock, cur_valid, buf[cur], s[cur]);
+                }
+            } else {
+                #pragma unroll
+                for (int pass = 0; pass < Passes; ++pass) {
+                    const int cur = pass & 1, nxt = cur ^ 1;
+                    isa::wait_loads(0);
+                    if (pass + 1 < Passes)
+                        issue_loads(base_idx + (pass + 1) * WarpsPerBlock, cur_valid, buf[nxt], s[nxt]);
+                    reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
+                }
+            }
+        }
+    } else if constexpr (OneToken) {
         combine_chunk(first_idx);
     } else {
         const int stride = int(gridDim.x) * WarpsPerBlock;
