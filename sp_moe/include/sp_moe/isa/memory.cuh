@@ -88,6 +88,10 @@ __device__ __forceinline__ void wait_remote_stores() {
     __ppu_wait_remote_vstcnt(0);
 }
 
+__device__ __forceinline__ void sync_tsm() {
+    __ppu_barrier_sync_nocnt(0, 1);
+}
+
 __device__ __forceinline__ void fence_system_uncached() {
     __ppu_threadfence_system_uncache();
 }

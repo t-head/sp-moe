@@ -194,6 +194,82 @@ __device__ __forceinline__ void activate(const Launch& p, const mma::Accumulator
     }
 }
 
+// Stage quantized MXFP4 outputs and scales in TSM to emit coalesced full-width
+// bypass stores per row and coalesced uint16 scale-pair stores.
+template <int Rows, int ProjectRows, int NTile, typename Project, bool FullPanel>
+__device__ __forceinline__ void activate_staged(const Launch& p, const mma::Accumulator (&acc)[Project::MPanels][4],
+                                                int rows, int base, int col, uint8_t* memory) {
+    constexpr int RowU32 = Project::NWarps * 4;
+    constexpr int StrideU32 = RowU32 + 4;
+    constexpr int Pairs = Project::NWarps / 2;
+    constexpr int StageBytes = ProjectRows * (StrideU32 * 4 + Project::NWarps);
+    static_assert(Project::ScratchBytes >= StageBytes && (I / 2) % 16 == 0 && (NTile / 4) % 16 == 0);
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int sub = lane % 4;
+    const int warp_m = warp % Project::MWarps;
+    const int warp_n = warp / Project::MWarps;
+    const int panel_base = warp_m * 16 * Project::MPanels;
+    auto* mid_s = reinterpret_cast<uint32_t*>(memory);
+    auto* sf_s = memory + ProjectRows * StrideU32 * 4;
+    isa::sync_tsm();
+    #pragma unroll
+    for (int m = 0; m < Project::MPanels; ++m) {
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int first = panel_base + 16 * m + half * 8;
+            if constexpr (!FullPanel) {
+                if (first >= rows)
+                    continue;
+            }
+            const int row = first + lane / 4;
+            float values[8], peak = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int j = (i & 1) + (i & 2) * 2 + half * 2;
+                values[i] = swiglu(acc[m][i / 4].v[j], acc[m][i / 4 + 2].v[j], p.clamp);
+                peak = fmaxf(peak, fabsf(values[i]));
+            }
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1, 4));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2, 4));
+            const uint32_t bits = __float_as_uint(fmaxf(peak, 1.e-10f));
+            const uint32_t exponent = (bits >> 23) - 2 + ((bits & 0x7fffffu) > 0x400000u);
+            const float inv = __uint_as_float((254 - exponent) << 23);
+            uint32_t bytes = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                bytes |= uint32_t(isa::fp4_pair(values[2 * i] * inv, values[2 * i + 1] * inv)) << (i * 8);
+            const uint32_t a = __shfl_xor_sync(0xffffffff, bytes, 1, 4);
+            const uint32_t packed_col = __byte_perm(bytes, a, (sub & 1) ? 0x3715 : 0x6240);
+            const uint32_t other = __shfl_xor_sync(0xffffffff, packed_col, 2, 4);
+            const uint32_t packed = __byte_perm(packed_col, other, sub < 2 ? 0x5410 : 0x3276);
+            mid_s[row * StrideU32 + warp_n * 4 + sub] = packed;
+            if (sub == 0)
+                sf_s[((warp_n / 2) * ProjectRows + row) * 2 + (warp_n & 1)] = uint8_t(exponent);
+        }
+    }
+    isa::sync_tsm();
+    constexpr int RowU4 = Project::NWarps;
+    constexpr int StrideU4 = StrideU32 / 4;
+    constexpr int MidRowU4 = (I / 2) / 16;
+    const auto* mid_u4 = reinterpret_cast<const uint4*>(mid_s);
+    auto* dst_base = reinterpret_cast<uint4*>(p.mid + int64_t(base) * (I / 2) + col * (NTile / 4));
+    const int total_u4 = rows * RowU4;
+    for (int i = tid; i < total_u4; i += Project::Threads) {
+        const int r = i / RowU4;
+        const int v = i % RowU4;
+        isa::store_bypass(dst_base + int64_t(r) * MidRowU4 + v, mid_u4[r * StrideU4 + v]);
+    }
+    const auto* sf_u16 = reinterpret_cast<const uint16_t*>(sf_s);
+    auto* sf_dst = reinterpret_cast<uint16_t*>(p.mid_sf) + int64_t(base) * (I / 64) + int64_t(col * Pairs) * Rows;
+    #pragma unroll
+    for (int pair = 0; pair < Pairs; ++pair) {
+        for (int r = tid; r < rows; r += Project::Threads)
+            isa::store_bypass(sf_dst + int64_t(pair) * Rows + r, sf_u16[pair * ProjectRows + r]);
+    }
+}
+
 template <int Rows, int NTile, typename Project, bool StagePadding>
 __device__ __forceinline__ void routed_staged_store(const Launch& p, const typename Project::Result& acc,
                                                     int live_rows, int base, int column, uint8_t* memory) {
@@ -207,7 +283,7 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
     static_assert(Project::ScratchBytes >= Rows * NTile * sizeof(bf16));
     auto* staging = reinterpret_cast<uint4*>(memory);
     // The staging area overlays the AIU buffers after their last consumer.
-    __syncthreads();
+    isa::sync_tsm();
     #pragma unroll
     for (int m = 0; m < Project::MPanels; ++m) {
         #pragma unroll
@@ -231,7 +307,7 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
             }
         }
     }
-    __syncthreads();
+    isa::sync_tsm();
     constexpr int Batch = 2;
     constexpr int WarpsPerBlock = Project::Threads / 32;
     // Each warp scatters several rows. Keep one peer per lane for each
@@ -388,10 +464,13 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         const int owner = p.ranks == MaxRanks ? int(exp) / LocalExperts : int(exp) / (Experts / p.ranks);
         bool seen = exp >= uint64_t(Experts);
         while (__ballot_sync(0xffffffffu, seen) != 0xffffffffu) {
-            if (!seen) {
-                seen = isa::acquire(header(p, p.rank).outputs_ready + owner) == epoch;
-            }
+            if (!seen)
+                seen = isa::load_bypass(header(p, p.rank).outputs_ready + owner) == epoch;
+            if (__ballot_sync(0xffffffffu, seen) != 0xffffffffu)
+                isa::pause();
         }
+        if (lane == 0)
+            (void)isa::acquire(header(p, p.rank).outputs_ready + p.rank);
         __syncwarp();
         return valid;
     };

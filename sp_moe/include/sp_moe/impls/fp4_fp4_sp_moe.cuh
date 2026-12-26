@@ -233,8 +233,9 @@ struct RoutePacket {
             const uint32_t tag = epoch & TagMask;
             comm::publish_epoch(header(p, t).arrivals[epoch & 1u] + p.rank, (word << TagBits) | tag);
             const auto* flag = header(p, p.rank).arrivals[epoch & 1u] + t;
-            while (((word = isa::acquire(flag)) & TagMask) != tag)
+            while (((word = isa::load_bypass(flag)) & TagMask) != tag)
                 isa::pause();
+            (void)isa::acquire(flag);
             inbox[t] = word >> TagBits;
         }
         __syncthreads();
@@ -1246,7 +1247,12 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
                                    (Rows == 96 && MediumExperts);
         constexpr bool PairPeak = (Height == 96 && DenseM96) ||
                                   (Height == 192 && TallRoutedGate && !DeepPipeline && ProjectRows > 128);
-        activate<Rows, Panels, FullPanel, PairPeak>(p, result.block, tile.rows, base, panel, column);
+        constexpr int StageBytes = ProjectRows * ((P::NWarps * 4 + 4) * 4 + P::NWarps);
+        if constexpr (!G::SplitDown && N >= 256 && ProjectRows >= 64 && P::ScratchBytes >= StageBytes)
+            activate_staged<Rows, ProjectRows, N, P, FullPanel>(
+                p, result.block, tile.rows, base, col, memory);
+        else
+            activate<Rows, Panels, FullPanel, PairPeak>(p, result.block, tile.rows, base, panel, column);
     } else if constexpr (N >= 256 && P::ScratchBytes >= ProjectRows * N * sizeof(bf16)) {
         // For these projections, stage whole panels to avoid divergent shared
         // stores. Only live rows have return descriptors and reach the scatter.
@@ -1316,11 +1322,9 @@ __global__ void shared_kernel(Launch p, int teams, int workers = 0) {
     for (int j = column; j < count * Down; j += width) {
         run_shared_tile<false, G::M, typename G::SharedDown, 1>(
             p, team + (j / Down) * teams, j % Down, memory, q.se_quant_done + team, producers);
-        __syncthreads();
+        isa::sync_tsm();
     }
     if constexpr (RefillRows > 0) {
-        isa::wait_stores();
-        __syncthreads();
         compute_queue<RefillRows, false, RefillOrder, true>(p, workers);
     }
 }
@@ -1461,7 +1465,7 @@ __device__ __forceinline__ void compute_queue(const Launch& p, int workers) {
                                                          n % 3 == 0 : !(n & down_mask))));
             take_down = drained || (!take_down && eligible);
         }
-        __syncthreads();
+        isa::sync_tsm();
         // The ticket barrier joins deferred W1 stores, even on exit.
         if (retired >= 0)
             publish(retired);
@@ -1503,22 +1507,23 @@ __device__ __forceinline__ void compute_queue(const Launch& p, int workers) {
             }
         }
     }
+    isa::wait_stores();
     isa::wait_remote_stores();
     __syncwarp();
     if (threadIdx.x % 32 == 0)
         isa::fence_system_uncached();
 }
 
-template <int Height, bool Assist, bool OrderExperts,
+template <int Height, bool Assist, bool OrderExperts, bool SkipPack = false,
           std::enable_if_t<!TileGeometry<Height>::SplitDown, int> = 0>
 __global__ void compute(Launch p, int workers) {
-    compute_queue<Height, Assist, OrderExperts>(p, workers);
+    compute_queue<Height, Assist, OrderExperts, SkipPack>(p, workers);
 }
 
-template <int Height, bool Assist, bool OrderExperts,
+template <int Height, bool Assist, bool OrderExperts, bool SkipPack = false,
           std::enable_if_t<TileGeometry<Height>::SplitDown, int> = 0>
 __global__ __launch_bounds__(TileGeometry<Height>::Threads, 1) void compute(Launch p, int workers) {
-    compute_queue<Height, Assist, OrderExperts>(p, workers);
+    compute_queue<Height, Assist, OrderExperts, SkipPack>(p, workers);
 }
 
 // All local kernels have retired at this join. Publish even from ranks with
@@ -1994,7 +1999,7 @@ inline hggcError_t launch(const Launch& p, hggcStream_t stream, hggcStream_t sid
             if constexpr (CanOrderExperts) {
                 if (p.tokens > 0 && compact_routes_enabled(p)) {
                     if (p.tokens <= SharedPlan<96>::M)
-                        return launch_roles<96, ExpertOrder::ShortFirst>(p, stream, side, start, done);
+                        return launch_roles<96, ExpertOrder::LongFirst>(p, stream, side, start, done);
                     // Prefer a single SE tile whose threads can refill the M96 queue.
                     if constexpr (UseTallShared<96>) {
                         if (p.shared_x && p.tokens <= TallShared::M)
