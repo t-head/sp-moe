@@ -283,9 +283,7 @@ struct RoutePacket {
             inbox[t] = word >> TagBits;
         }
         __syncthreads();
-        if (t == 0)
-            (void)isa::acquire(header(p, p.rank).arrivals[epoch & 1u]);
-        __syncthreads();
+        asm volatile("" ::: "memory");
         return {inbox[src]};
     }
 };
@@ -529,8 +527,8 @@ __device__ __forceinline__ void compact_routes(const Launch& p, Queues& q) {
     const auto* in = route_bank(p, p.rank, src, epoch);
     const auto packet = RoutePacket::exchange<DispatchThreads, Rows >= 96>(p, epoch, src, sent);
     const int n = packet.size();
-    // Cache up to four routes per lane in registers across histogram and scatter.
-    constexpr int CacheEntries = 4;
+    // Cache up to four routes per lane in registers across histogram and scatter on tall tiles.
+    constexpr int CacheEntries = Rows >= 96 ? 4 : 1;
     const int lane_in_team = t % Team;
     uint32_t cached[CacheEntries];
     #pragma unroll
@@ -849,7 +847,7 @@ __device__ __forceinline__ void pull_tiles(const Launch& p, Queues& q, int tiles
 // The row queue credits any padding to the final live row. Both queues
 // release W1 only after the corresponding stores have drained.
 template <int Height, int DispatchThreads = dispatch_threads<Height>, ExpertOrder Order = ExpertOrder::Natural>
-__global__ __launch_bounds__(DispatchThreads, DispatchThreads == 512 ? 4 : 1) void dispatch(Launch p, int blocks) {
+__global__ __launch_bounds__(DispatchThreads, DispatchThreads == 512 ? ((Height >= 96 && CanOrderExperts) ? 4 : 3) : 1) void dispatch(Launch p, int blocks) {
     constexpr int Rows = slot_rows<Height>;
     constexpr int Groups = DispatchThreads == 512 ? PullGroups<Height> : 0;
     trace_unit(p, 0);
@@ -1026,8 +1024,7 @@ struct FP4Project : BlockShape<M, N, KBytes, ChunkBytes, StageCount, RowPanels> 
             // Load weights independently of the activation warp's readiness check.
             // On the tall SE schedule, rotate M64/M96 W2 loads only. W1 can also use M64.
             constexpr bool tall = ScaleStride == 192 && TallRoutedGate && !DeepPipeline;
-            constexpr bool rotate = (ScaleStride == 96 && DenseM96 && SplitM96) ||
-                                    (tall && !First && (M == 64 || M == 96));
+            constexpr bool rotate = tall && !First && (M == 64 || M == 96);
             const int issuer = DedicatedLoads ? warp - ComputeWarps :
                                rotate ? (warp + 2) % ComputeWarps : warp;
             issue_weights(weights_for(k), k, issuer);
@@ -1364,11 +1361,10 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
     constexpr int Stages = SingleStep && DeepPipeline ? 4 : ProjectRows > Height ? 2 : G::Stages;
     // For a full M128 projection, split each N64 stripe between its two
     // warps so they do not fetch the same B fragments from shared memory.
-    // SplitM96 and M128 with short expert lists also allow partial projections.
+    // M128 with short expert lists also allows partial projections.
     // A split stripe requires the staged scatter, which may not fit for short K.
     constexpr bool SplitN = !First && N == 256 && G::Down::MWarps == 2 &&
-                            (ProjectRows == 128 || (Height == 128 && FewExperts) ||
-                             (Height == 96 && SplitM96)) &&
+                            (ProjectRows == 128 || (Height == 128 && FewExperts)) &&
                             G::Down::ScratchBytes >= ProjectRows * N * sizeof(bf16);
     // WaitAll moves W1 readiness checks ahead of the W2 K loop. Snapshot
     // falls back to per-stage checks if any column is still pending.
@@ -1491,8 +1487,8 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
     } else if constexpr (N >= 256 && P::ScratchBytes >= ProjectRows * N * sizeof(bf16)) {
         // For these projections, stage whole panels to avoid divergent shared
         // stores. Only live rows have return descriptors and reach the scatter.
-        constexpr bool StagePadding = (Height == 192 && TallRoutedGate && ProjectRows <= 96) ||
-                                      (Height == 96 && DenseM96 && !SplitM96);
+        constexpr bool StagePadding = (Height == 192 && TallRoutedGate && (DeepPipeline || ProjectRows <= 96)) ||
+                                      (Height == 96 && MediumExperts);
         routed_staged_store<ProjectRows, N, P, StagePadding>(
             p, result, tile.rows, idx * Rows + row_offset, col, memory);
     } else {
@@ -2216,14 +2212,25 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
     if (auto err = hggcGetLastError(); err != hggcSuccess)
         return err;
     int helper_blocks = 0;
-    if constexpr (CompactDecode) {
+    auto launch_helper = [&]() -> hggcError_t {
+        if constexpr (CompactDecode) {
+            // When one down-projection tile per expert fits in two waves,
+            // a full refill grid mostly contends for the last few tickets.
+            const bool short_queue = Rows == 16 && CompactExperts * (H / G::N) <= 2 * budget.routed;
+            const int resident = short_queue ? std::min(budget.helper, 2 * CompactDispatchBlocks) : budget.helper;
+            // Keep enough helpers to reuse the dispatch partition after the pulls on small tiles.
+            const int refill = (Rows < 96 && parallel_dispatch) ? CompactDispatchBlocks : 0;
+            helper_blocks = std::max(resident, narrow_dispatch ? 20 : refill);
+            compute<Rows, true, OrderExperts><<<helper_blocks, G::Threads, G::Bytes, stream>>>(p, workers);
+            return hggcGetLastError();
+        }
+        return hggcSuccess;
+    };
+    const bool early_helper = CompactDecode && Rows >= 96 && has_se;
+    if (early_helper) {
         // Submit helper immediately after dispatch on stream before compute/SE
         // so Sail graph scheduling never stalls helper behind shared_kernel.
-        const bool short_queue = Rows == 16 && CompactExperts * (H / G::N) <= 2 * budget.routed;
-        const int resident = short_queue ? std::min(budget.helper, 2 * CompactDispatchBlocks) : budget.helper;
-        helper_blocks = narrow_dispatch ? std::max(resident, 20) : resident;
-        compute<Rows, true, OrderExperts><<<helper_blocks, G::Threads, G::Bytes, stream>>>(p, workers);
-        if (auto err = hggcGetLastError(); err != hggcSuccess)
+        if (auto err = launch_helper(); err != hggcSuccess)
             return err;
     }
     const bool sep_pack = CompactDecode && Rows >= 96 && p.input && compact && p.tokens >= 64;
@@ -2265,6 +2272,10 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
             }
         }
         if (auto err = hggcEventRecord(p.options.shared_done, p.options.shared_stream); err != hggcSuccess)
+            return err;
+    }
+    if (!early_helper) {
+        if (auto err = launch_helper(); err != hggcSuccess)
             return err;
     }
     if (p.options.show_occupancy) {
