@@ -80,11 +80,11 @@ constexpr int tile_n = Rows == 16 || (Rows == 192 && !CanOrderExperts) ? 128 :
 // Size each slot for the narrowest W1 task.
 constexpr int MaskWords = (I / 64 + 31) / 32;
 
-// A 512-thread CTA moves 16 rows per pass. Divide M48 and M96
-// into single-pass stripes. M128 and M160/M192 use up to two passes per group.
+// A 512-thread CTA moves 16 rows per pass. Divide M48, M96 and M160
+// into single-pass stripes. M128 uses up to two passes per group.
 template <int Rows>
 constexpr int PullGroups = Rows == 32 ? 2 : Rows == 48 ? 3 :
-                           Rows == 96 ? 6 : (Rows == 192 && CanOrderExperts) ? 5 :
+                           Rows == 96 ? 6 : (Rows == 192 && CanOrderExperts) ? 10 :
                            (Rows == 64 || Rows == 128) ? 4 : 0;
 
 // W1 and W2 always have separate queues. The lead controls the first W2 claim.

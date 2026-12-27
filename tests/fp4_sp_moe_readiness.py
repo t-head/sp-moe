@@ -115,12 +115,13 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, workspace):
 def _expected_dispatch(workspace, tokens, height):
     # Predict (stripe groups, CTAs) for the DSV4.1-Flash readiness cases.
     # The device trace must not supply the expected number of exit tickets.
+    local = workspace.layout.local_experts
     shared = workspace.num_shared_experts
-    if height == 160:
-        return 5, 3 * workspace._plan.dispatch_units
+    groups = height // 16
+    if height == 160 or (height == 96 and local <= 8):
+        return groups, 4 * workspace._plan.dispatch_units
     if height == 192:
         return 6, 8
-    groups = height // 16
     if height == 48 and tokens <= 64:
         return groups, 4
     if workspace.dispatch_ces == 1 and (height == 32 or (height == 48 and not shared)):

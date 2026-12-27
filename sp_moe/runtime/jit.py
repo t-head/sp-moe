@@ -71,10 +71,11 @@ def _source_hash(source: str) -> str:
 
 def compile_kernel(entry: str, source: str, defines: tuple[str, ...], cache: Path) -> Path:
     """Publish a complete source and library pair for each specialization."""
+    flags = _FLAGS + (('-Xllvm=-ppu-pref-mma-reuse=true',) if entry == 'fp4_fp4_sp_moe' else ())
     # Compiler identity and internal headers stay fixed for this process.
     with _INIT_LOCK:
         compiler, version = _compiler()
-        signature = (entry, version, _FLAGS, defines, _source_hash(source))
+        signature = (entry, version, flags, defines, _source_hash(source))
     key = sha256(repr(signature).encode()).hexdigest()
     target = cache / f'kernel.{entry}.{key}'
     library = target / 'kernel.so'
@@ -86,7 +87,7 @@ def compile_kernel(entry: str, source: str, defines: tuple[str, ...], cache: Pat
                 with tempfile.TemporaryDirectory(dir=cache) as folder:
                     tmp = Path(folder)
                     (tmp / 'kernel.cu').write_text(source, encoding='utf-8')
-                    subprocess.run([compiler, *_FLAGS, f'-I{_INCLUDE}', *defines,
+                    subprocess.run([compiler, *flags, f'-I{_INCLUDE}', *defines,
                                     '-o', 'kernel.so', 'kernel.cu'], cwd=tmp, check=True)
                     # Flush the files and then their directory entries before publishing to other ranks.
                     for path in (tmp / 'kernel.cu', tmp / 'kernel.so', tmp):
