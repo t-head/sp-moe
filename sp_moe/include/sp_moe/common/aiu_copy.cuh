@@ -10,13 +10,18 @@ template <int Rows, int Chunk, int Stride, int ScaleStride, bool MX, int Groups>
 struct ActivationCopy {
     static constexpr int Slices = Chunk / 32;
 
-    template <class Stage>
+    template <bool RowsFirst = false, class Stage>
     __device__ __forceinline__ static void issue(Stage& stage, const uint8_t* a, const uint16_t* scales,
                                                 int rows, int k) {
-        // Queue the short MX scale transfer ahead of the larger row tile.
+        auto issue_rows = [&]() {
+            isa::copy_swizzled_rows<Rows, Chunk>(stage.a, a, rows, Stride, k * Chunk);
+        };
+        if constexpr (RowsFirst)
+            issue_rows();
         if constexpr (MX)
             isa::copy_a_scales<Rows, Slices, ScaleStride>(stage.sa, scales, rows, k * Slices, Groups * Slices);
-        isa::copy_swizzled_rows<Rows, Chunk>(stage.a, a, rows, Stride, k * Chunk);
+        if constexpr (!RowsFirst)
+            issue_rows();
     }
 
     __device__ __forceinline__ static uint4 load(const uint8_t* tile, int row, int slice) {

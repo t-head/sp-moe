@@ -35,7 +35,7 @@ def tile_boundaries(geometry, ranks, shared):
         if local != topk:
             vectors.append((128,) * ranks)
         if shared:
-            # Exercise adjacent partial batches with the same eight pull groups.
+            # Exercise adjacent partial batches with the same nine pull groups.
             vectors.append((123, 124) * (ranks // 2))
         else:
             # Straddle M144 with adjacent outgoing batch sizes.

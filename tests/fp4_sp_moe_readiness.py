@@ -11,7 +11,7 @@ from .common import (
 )
 
 
-def _routing_cases(variants, rank, ranks, geometry, tokens, dispatch_ces):
+def _routing_cases(variants, rank, ranks, geometry, tokens, workspace):
     experts, topk = geometry[2:]
     local = experts // ranks
     routes = tokens * topk
@@ -26,9 +26,28 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, dispatch_ces):
         # EP32 keeps the M96 routed pitch when SE switches to a larger tile.
         if ranks == 32 and 128 < tokens <= 160:
             height = 96
-        if ranks == 64 and 120 <= tokens <= 152 and dispatch_ces == 1:
-            height = 192
-    yield 'rank_zero', variants, height
+    if ranks in (8, 64) and local == topk == 6 and 120 <= tokens <= 152 and workspace.dispatch_ces == 1:
+        height = 192
+    if experts == 384:
+        yield 'rank_zero', variants, height
+    if local == topk == 6 and height == 192 and tokens == 128:
+        # Every token visits all six experts on its destination rank. Send
+        # the surplus to rank one to put a chosen tail in a reused slot.
+        full = (tokens * ranks - 144) // height
+        if (full + 1) * local <= workspace._ring_rows // height:
+            raise AssertionError('M192 readiness requires a reused slot')
+        # The regular EP64 rank_zero case already ends with 128 live rows.
+        tails = [('m144_wrap', (129, 144))]
+        if ranks == 8:
+            tails.insert(0, ('m128_wrap', (128, 129)))
+        for name, sizes in tails:
+            inputs = []
+            for (x, sf, ids, weights, dense), tail in zip(variants, sizes, strict=True):
+                keep, extra = divmod(full * height + tail, ranks)
+                target = ids.clone()
+                target[keep + (rank < extra):] += local
+                inputs.append((x, sf, target, weights, dense))
+            yield name, inputs, height
     if ranks == 64 and routes <= 16:
         # Exercise both publisher warps, including a spill for each destination.
         across = [(x, sf, ids + ((rank + 32) % ranks) * local, weights, dense)
@@ -99,7 +118,9 @@ def _expected_dispatch(workspace, tokens, height):
     shared = workspace.num_shared_experts
     if height == 192:
         if local == workspace.num_topk and workspace.dispatch_ces == 1:
-            return 8, 9 if not shared and tokens < 128 else 8
+            if shared:
+                return 9, 9
+            return 8, 9 if tokens < 128 else 8
         return 6, 8
     groups = height // 16
     if height == 48 and tokens <= 64:
@@ -119,8 +140,8 @@ def _stripes_ready(workspace, tokens, tiles, routes, height):
     if q[2] != tiles or q[7] != routes or workspace._placement[21].item() != blocks:
         return False
     if not tiles:
-        # Empty owners leave the previous launch's slots untouched.
-        return q[8] == q[9] == q[15] == 0
+        # Empty owners leave slots untouched. Each pull CTA still claims an exit ticket.
+        return q[8] == q[9] == q[15] == 0 and q[14] == blocks
     ring = workspace._ring_rows // height
     reuse = tiles > ring
     # On wrap each warp claims individual rows and one exit ticket. Otherwise
@@ -147,10 +168,22 @@ def _stripes_ready(workspace, tokens, tiles, routes, height):
 
 
 def check_alternating(args, group, shared):
+    geometry = MODEL_PRESETS[args.model]
+    report = _check_geometry(args, group, shared, geometry)
+    if group.size() == 8 and args.num_tokens == 128 and report['dispatch_ces'] == 1:
+        # Keep the default EP8 check and reproduce the EP64 six-expert queue in CI.
+        h, i, _, topk = geometry
+        extra = _check_geometry(args, group, shared, (h, i, group.size() * topk, topk))
+        report['results'].extend(extra['results'])
+        report['checked_cases_per_rank'] = len(report['results'])
+        report['min_reference_separation'] = min(report['min_reference_separation'], extra['min_reference_separation'])
+    return report
+
+
+def _check_geometry(args, group, shared, geometry):
     import deep_gemm
 
     rank, ranks, tokens = group.rank(), group.size(), args.num_tokens
-    geometry = MODEL_PRESETS[args.model]
     _, _, _, routed, dense = workload(rank, ranks, args.capacity, geometry,
                                        shared_fp8_fp8_ptpc=shared, weight_seed=args.seed + rank * 104729)
     ref = cases.ReferenceMoE(deep_gemm, *routed[0], *routed[1], rank, ranks)
@@ -175,7 +208,7 @@ def check_alternating(args, group, shared):
     results = []
     separations = []
     try:
-        for name, variants, height in _routing_cases(inputs, rank, ranks, geometry, tokens, workspace.dispatch_ces):
+        for name, variants, height in _routing_cases(inputs, rank, ranks, geometry, tokens, workspace):
             references, credits = [], []
             for x, _, *routes in variants:
                 references.append(_ab_reference(ref, dense_ref, (*cases.quantize(x), *routes), ranks, args.clamp))
@@ -216,7 +249,8 @@ def check_alternating(args, group, shared):
                 info = torch.tensor([ok, fixed, finite, -current, previous, routed_ok, shared_ok, credits_ok],
                                     dtype=torch.float64, device='cpu')
                 dist.all_reduce(info, op=dist.ReduceOp.MIN, group=group)
-                results.append(dict(routing=name, step=replay - 1, variant='AB'[v], passed=bool(info[0]),
+                results.append(dict(routing=name, num_experts=geometry[2], step=replay - 1, variant='AB'[v],
+                                    passed=bool(info[0]),
                                     addresses_unchanged=bool(info[1]), finite=bool(info[2]),
                                     routed_exact=bool(info[5]), shared_exact=bool(info[6]),
                                     credits_ok=bool(info[7]) if height is not None else None,
@@ -224,6 +258,7 @@ def check_alternating(args, group, shared):
                 if not info[0]:
                     raise AssertionError(f'Readiness replay {replay} failed: {results[-1]}')
         return dict(model=args.model, ranks=ranks, shared_expert=shared, routed_precision=cases.PRECISION,
+                    dispatch_ces=workspace.dispatch_ces,
                     tokens_per_rank=tokens, readiness_mode=args.mode, readiness_steps=args.replays,
                     eager_repeats_per_variant=EAGER_REPEATS_PER_VARIANT,
                     min_reference_separation=min(separations), seed=args.seed,

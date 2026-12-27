@@ -135,7 +135,7 @@ __device__ __forceinline__ void shared_epilogue(const Launch& p, const typename 
 }
 
 // Four lanes share one K32 scale. Quantize the FP32 SwiGLU result directly.
-template <int Rows, int Panels, bool FullPanel>
+template <int Rows, int Panels, bool FullPanel, bool PairPeak>
 __device__ __forceinline__ void activate(const Launch& p, const mma::Accumulator (&acc)[Panels][4],
                                          int rows, int base, int panel_base, int column) {
     const int lane = threadIdx.x % 32;
@@ -154,18 +154,25 @@ __device__ __forceinline__ void activate(const Launch& p, const mma::Accumulator
             }
             const int row = first + lane / 4;
             const int dest = base + row;
-            float values[8], peak = 0.f;
+            // Two independent maxima shorten the reduction chain on larger projections.
+            constexpr int Chains = PairPeak ? 2 : 1;
+            float values[8], maxima[Chains] = {};
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int j = (i & 1) + (i & 2) * 2 + half * 2;
                 values[i] = swiglu(acc[m][i / 4].v[j], acc[m][i / 4 + 2].v[j], p.clamp);
-                peak = fmaxf(peak, fabsf(values[i]));
+                maxima[i % Chains] = fmaxf(maxima[i % Chains], fabsf(values[i]));
             }
+            float peak = maxima[0];
+            if constexpr (PairPeak)
+                peak = fmaxf(peak, maxima[1]);
             peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1, 4));
             peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2, 4));
             // ceil_pow2(amax / 6) changes exponent just above a significand of 1.5.
             const uint32_t bits = __float_as_uint(fmaxf(peak, 1.e-10f));
-            const uint32_t exponent = (bits >> 23) - 2 + ((bits & 0x7fffffu) > 0x400000u);
+            // Adding 2^22 - 1 carries into the exponent only above that threshold.
+            const uint32_t exponent = PairPeak ? ((bits + 0x3fffffu) >> 23) - 2u :
+                                               (bits >> 23) - 2 + ((bits & 0x7fffffu) > 0x400000u);
             const float inv = __uint_as_float((254 - exponent) << 23);
             auto* out = p.mid + int64_t(dest) * (I / 2) + column * 16;
             // Transpose four lanes of strided bytes into four aligned words.
@@ -345,10 +352,11 @@ __device__ __forceinline__ void quantize_shared_row(const Launch& p, int row) {
 }
 
 // Weight the BF16 returns in top-k order, then round before adding the shared expert.
-template <int BlockThreads, bool OneToken, bool FullToken = false>
+template <int BlockThreads, bool OneToken, bool FullToken = false, bool PrefetchShared = false>
 __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoch) {
     if (p.tokens <= 0)
         return;
+    static_assert(!PrefetchShared || FullToken);
     constexpr int WarpsPerBlock = BlockThreads / 32;
     constexpr int ChunksPerRow = H / 256;
     static_assert(H % 256 == 0);
@@ -365,7 +373,7 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
     const auto* ids = p.topk_idx;
     const auto* weights = p.topk_weights;
     const auto* returns_base = reinterpret_cast<const uint4*>(local_buf + p.return_offset);
-    const bool has_shared = (p.shared_x != nullptr);
+    const bool has_shared = PrefetchShared || p.shared_x != nullptr;
     const bool out_aligned128 = (reinterpret_cast<uintptr_t>(p.out) & 127u) == 0u;
     const bool out_aligned4 = (reinterpret_cast<uintptr_t>(p.out) & 3u) == 0u;
     constexpr uint32_t DenseMask = (1u << TopK) - 1u;
@@ -388,8 +396,8 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         return valid;
     };
 
-    // The compact grid assigns one chunk per warp. All warps in a CTA
-    // share a token, so warp zero only needs to publish its mask once.
+    // Each warp handles one chunk per pass. All warps in a compact CTA
+    // share a token, so warp zero publishes its mask once per token.
     auto get_valid = [&](int idx) -> uint32_t {
         if constexpr (OneToken) {
             static_assert(ChunksPerRow % WarpsPerBlock == 0);
@@ -411,11 +419,13 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         const int chunk = idx % ChunksPerRow;
         const int64_t first_route = int64_t(token) * TopK;
         const int64_t chunk_vec_base = int64_t(chunk) * 32;
-        if (has_shared) {
-            const uint4* ssrc = reinterpret_cast<const uint4*>(p.shared_out) + int64_t(token) * (H / 8) + chunk_vec_base;
-            sdst = isa::load_bulk(ssrc + lane);
-        } else {
-            sdst = {0u, 0u, 0u, 0u};
+        if constexpr (!PrefetchShared) {
+            if (has_shared) {
+                const uint4* ssrc = reinterpret_cast<const uint4*>(p.shared_out) + int64_t(token) * (H / 8) + chunk_vec_base;
+                sdst = isa::load_bulk(ssrc + lane);
+            } else {
+                sdst = {0u, 0u, 0u, 0u};
+            }
         }
         if (valid == DenseMask) {
             #pragma unroll
@@ -517,9 +527,18 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
             #pragma unroll
             for (int slot = 0; slot < TopK; ++slot)
                 route_weights[slot] = weights[int64_t(token) * TopK + slot];
-            const uint32_t cur_valid = get_valid(base_idx);
             uint4 buf[2][TopK];
             uint4 s[2];
+            if constexpr (PrefetchShared) {
+                // The shared stream has joined. Fetch both local fragments
+                // before get_valid waits for the routed peers.
+                static_assert(Passes == 2);
+                const auto* local = reinterpret_cast<const uint4*>(p.shared_out) + int64_t(token) * (H / 8);
+                #pragma unroll
+                for (int pass = 0; pass < Passes; ++pass)
+                    s[pass] = isa::load_bulk(local + (warp + pass * WarpsPerBlock) * 32 + lane);
+            }
+            const uint32_t cur_valid = get_valid(base_idx);
             issue_loads(base_idx, cur_valid, buf[0], s[0]);
             if (Passes > 1 && cur_valid == DenseMask) {
                 issue_loads(base_idx + WarpsPerBlock, cur_valid, buf[1], s[1]);
@@ -527,7 +546,8 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
                 for (int pass = 0; pass < Passes; ++pass) {
                     const int cur = pass & 1;
                     if (pass + 1 < Passes)
-                        has_shared ? isa::wait_loads(TopK + 1) : isa::wait_loads(TopK);
+                        // Only the next pass's outstanding loads may remain.
+                        (has_shared && !PrefetchShared) ? isa::wait_loads(TopK + 1) : isa::wait_loads(TopK);
                     else
                         isa::wait_loads(0);
                     reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
