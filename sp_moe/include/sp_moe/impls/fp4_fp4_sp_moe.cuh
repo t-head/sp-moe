@@ -196,7 +196,7 @@ struct RoutePacket {
         constexpr int Peers = CompactRanks, Local = CompactExperts;
         static_assert(Local <= (1 << ExpertBits) && Threads % Peers == 0 && Threads / Peers >= Inline);
         constexpr int Team = Threads / Peers;
-        constexpr int SendBufCols = (Threads == 512 && Peers <= 16) ? 128 : 0;
+        constexpr int SendBufCols = (Threads == 512 && Peers <= 64) ? (Peers <= 16 ? 128 : 64) : 0;
         __shared__ uint32_t heads[Peers][Inline], inbox[Peers];
         __shared__ __align__(16) uint32_t send_buf[SendBufCols ? Peers : 1][SendBufCols ? SendBufCols : 1];
         const auto* ids = p.topk_idx;
@@ -518,7 +518,7 @@ __device__ __forceinline__ bool light_pull(int tiles, int total) {
 template <int Rows, int DispatchThreads, ExpertOrder Order, int Groups>
 __device__ __forceinline__ void compact_routes(const Launch& p, Queues& q) {
     constexpr int Local = CompactExperts, Peers = CompactRanks;
-    constexpr bool PerWarpHist = (Peers <= 16 && Local <= 32 && DispatchThreads == 512);
+    constexpr bool PerWarpHist = (Peers * Local <= 512 && Local <= 32 && DispatchThreads == 512);
     const int t = threadIdx.x;
     // Initialize the exchange counters at the same barrier as the election.
     __shared__ uint32_t owner_epoch, sent[Peers];
@@ -1082,7 +1082,7 @@ struct FP4Project : BlockShape<M, N, KBytes, ChunkBytes, StageCount, RowPanels> 
         auto issue_weights = [&](uint4* dst_packets, int k, int issuer) {
             constexpr int words = 2 * Slices * weight_words;
             if (issuer > 0 && issuer <= Shape::NWarps / 2) {
-                constexpr int width = M >= 32 && M < 128 && Shape::NWarps >= 4 && Shape::Chunk == 64 ? 64 : copy_width<words>;
+                constexpr int width = M >= 32 && Shape::NWarps >= 4 && Shape::Chunk == 64 ? 64 : copy_width<words>;
                 copy::WeightCopy<words, Shape::KGroups, width, true>::issue(dst_packets, b, issuer - 1, k);
             }
         };
@@ -1141,7 +1141,7 @@ struct FP4Project : BlockShape<M, N, KBytes, ChunkBytes, StageCount, RowPanels> 
         Result result{};
         constexpr int Ahead = Shape::Stages - 1;
         static_assert(Ahead >= 1 && Ahead <= Shape::KGroups);
-        if constexpr (!SplitN && (RowPanels >= 5 || (M == 128 && ScaleStride == 160 && RowPanels == 4)) && ActivationSteps == 1) {
+        if constexpr (!SplitN && (RowPanels >= 5 || (M == 128 && ScaleStride == 160 && RowPanels == 4) || (M == 96 && ScaleStride == 96 && RowPanels == 3)) && ActivationSteps == 1) {
             constexpr uint32_t StageBytes = sizeof(Stage);
             auto* storage_u8 = reinterpret_cast<uint8_t*>(storage);
             auto issue_at = [&](int k, uint32_t stage_b, auto wait_first, auto is_prolog) {
@@ -1445,9 +1445,10 @@ struct TileGeometry {
     // Two N128 gate tasks produce one K128 activation fragment.
     // An N512 gate task produces two fragments at once.
     static constexpr int N = tile_n<Rows>;
-    // Keep M128 and M160 at three stages to preserve routed CTA residency.
+    // Keep M128 at three stages to preserve routed CTA residency; M96 and
+    // TallWide160 fit four stages within two resident CTAs per CU.
     static constexpr int Stages = N == 512 ? 3 :
-                                  Rows == 96 ? 4 :
+                                  (Rows == 96 || TallWide160) ? 4 :
                                   (!DeepPipeline || Rows >= 128) ? 3 : Rows == 16 ? 5 : 4;
     // Keep eight warps for M32 with either N256 or N512; M32 N128 uses two warps (64t).
     // M48 N512 uses eight warps (256t), M48/M64 N256 use four warps (128t).
@@ -1473,13 +1474,12 @@ struct SharedGeometry {
     static constexpr int M = Height;
     static constexpr int N = Width;
     static constexpr int Cycles = Unroll;
-    // PairedShared (M256 N128) and M64 N128 stream 512B weight rows;
-    // NarrowMidN128 M128 N128 streams 256B weight rows; other four-panel N128 tiles stream 64B;
-    // N256 tiles stream 512B weight rows for higher weight throughput.
+    // M64 N128 streams 512B weight rows; NarrowMidN128 M128 N128 streams 256B weight rows;
+    // PairedShared (M256 N128), other four-panel N128 tiles, and M128 N256 stream 64B weight rows.
     static constexpr int PacketWidth = (N == 128 && Panels == 4)
-                                           ? ((Height == 64 || Height == 256) ? 512
+                                           ? (Height == 64 ? 512 : Height == 256 ? 64
                                               : (Height == 128 && NarrowMidN128) ? 256 : 64)
-                                           : (N == 256 && Height == 128 && Panels == 4 ? 512 : 0);
+                                           : (N == 256 && Height == 128 && Panels == 4 ? 64 : 0);
     using SharedGate = mma::DenseProject<M, N, H, Stages, Panels, PacketWidth>;
     using SharedDown = mma::DenseProject<M, N, I, Stages, Panels, PacketWidth>;
     static constexpr int Threads = SharedGate::Threads;
@@ -1588,7 +1588,7 @@ __device__ __forceinline__ void project_tile(const Launch& p, int idx, int col, 
             if (issuer > 0 && issuer <= P::NWarps / 2) {
                 constexpr int Words = mma::MXWeightWords<true>;
                 constexpr int WWords = 2 * P::Slices * Words;
-                constexpr int Width = ProjectRows >= 32 && ProjectRows < 128 && P::NWarps >= 4 && P::Chunk == 64
+                constexpr int Width = ProjectRows >= 32 && P::NWarps >= 4 && P::Chunk == 64
                                           ? 64 : mma::copy_width<WWords>;
                 const auto* b = mma::uniform_address(weights + packet * (K / 32) * Words);
                 auto* stg = reinterpret_cast<typename P::Stage*>(memory);
@@ -1701,8 +1701,8 @@ template <typename G, int RefillRows = 0, bool RefillOrder = false>
 __global__ void shared_kernel(Launch p, int teams, int workers = 0) {
     constexpr int Gates = 2 * I / G::N, Down = H / G::N;
     constexpr int Warps = G::Threads / 32;
-    constexpr bool Coalesce = RefillRows == 0 || G::M <= 64 || std::is_same_v<G, WideShared128>;
-    constexpr bool StageStore = RefillRows == 0;
+    constexpr bool Coalesce = true;
+    constexpr bool StageStore = true;
     extern __shared__ __align__(128) uint8_t memory[];
     trace_unit(p, 3);
     auto& q = queues(p);
@@ -1893,8 +1893,7 @@ __device__ __forceinline__ void compute_queue(const Launch& p, int workers_arg) 
             ticket = take_down ? w1_count + n : n;
             const bool eligible = !plan.columns_first && n + step >= uint32_t(plan.first) &&
                                   (reuse || (late || eager ? n + workers >= w1_count :
-                                             L1 > L2 || (G::TallWide160 ?
-                                                         !(n & 1u) : !(n & down_mask))));
+                                             L1 > L2 || (G::TallWide160 ? (plan.tiles <= 8 ? (!(n & 3u) && n + uint32_t(L1) < w1_count) : !(n & 1u)) : !(n & down_mask))));
             take_down = drained || (!take_down && eligible);
         }
         isa::sync_tsm();
@@ -1994,10 +1993,7 @@ __global__ void pack_input_kernel(Launch p) {
             #pragma unroll
             for (uint32_t j = 0; j < Passes; ++j) {
                 isa::wait_loads(Passes - 1 - j);
-                tsm_in[warp][0][lane] = vs[j].x;
-                tsm_in[warp][1][lane] = vs[j].y;
-                tsm_in[warp][2][lane] = vs[j].z;
-                tsm_in[warp][3][lane] = vs[j].w;
+                isa::store_bulk_shared_b32x4(tsm_in[warp], int(lane), vs[j]);
                 __syncwarp();
                 const uint4 lin_v = reinterpret_cast<const uint4*>(tsm_in[warp])[lane];
                 uint32_t exp_j = 0;
@@ -2440,9 +2436,9 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
         }
         return hggcSuccess;
     };
-    // Submit helper before SE when dispatch retires before SE (T<=128), and
-    // after SE refill when SE retires first (T>128) to avoid launch stalls.
-    const bool early_helper = CompactDecode && Rows >= 96 && has_se && p.tokens <= 128;
+    // Submit helper on stream before SE/routed work on large SE batches so
+    // dispatch-CE helpers start immediately once dispatch finishes.
+    const bool early_helper = CompactDecode && Rows >= 96 && has_se && p.tokens <= 256;
     if (early_helper) {
         if (auto err = launch_helper(); err != hggcSuccess)
             return err;
@@ -2478,9 +2474,10 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
     if constexpr (CompactDecode && Rows >= 96) {
         if (sep_pack) {
             const int batches = int((uint32_t(p.tokens) * (H / 256) + 31u) / 32u);
-            const int pblocks = std::min(batches, (has_se && Rows == 96)
-                ? std::max(1, (workers <= p.options.grids.compute_units) ? 2 * workers : workers)
-                : 5 * p.options.grids.compute_units);
+            const int cu = p.options.grids.compute_units;
+            const int pblocks = std::min(batches, has_se
+                ? std::max(1, std::min(cu, std::max(dense, cu - dense)))
+                : 2 * cu);
             pack_input_kernel<<<pblocks, 256, 0, side>>>(p);
             if (auto err = hggcGetLastError(); err != hggcSuccess)
                 return err;
@@ -2510,9 +2507,21 @@ inline hggcError_t launch_roles(const Launch& p, hggcStream_t stream, hggcStream
         return err;
     if (auto err = hggcStreamWaitEvent(stream, done, 0); err != hggcSuccess)
         return err;
+    if constexpr (CompactDecode && H % 1280 == 0) {
+        if (has_se && p.tokens > 128) {
+            finalize<160, true, true><<<p.tokens, 160, 0, stream>>>(p);
+            return hggcGetLastError();
+        }
+    }
     if constexpr (G::SplitDown && FusedTall) {
         if (has_se) {
             finalize<PairThreads, true, true><<<p.tokens, PairThreads, 0, stream>>>(p);
+            return hggcGetLastError();
+        }
+    }
+    if constexpr (CompactDecode && H % 2560 == 0) {
+        if (has_se && p.tokens >= 128 && p.tokens < 192) {
+            finalize<320, true, true><<<p.tokens, 320, 0, stream>>>(p);
             return hggcGetLastError();
         }
     }
