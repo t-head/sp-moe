@@ -37,8 +37,9 @@ def _ceil_div(n, d):
 
 
 def get_ring_tokens(layout, intermediate, routed_blocks, deep_pipeline):
+    narrow_mid = _compact(layout, intermediate) and 8 < layout.local_experts <= 32
     wide = not deep_pipeline and layout.hidden % 512 == 0 and 2 * intermediate % 512 == 0
-    widths = (128 if m in (16, 192) else 512 if m == 32 and wide else 256 for m in TILE_HEIGHTS)
+    widths = (128 if m in (16, 192) or (m == 32 and narrow_mid) else 512 if m == 32 and wide else 256 for m in TILE_HEIGHTS)
     rows = 0
     for m, width, workers in zip(TILE_HEIGHTS, widths, routed_blocks, strict=True):
         if workers <= 0:

@@ -64,6 +64,16 @@ __device__ __forceinline__ uint4 load_bulk_shared(const uint4* src) {
     return __ppu_shared_load_bulk_b32x4(src);
 }
 
+__device__ __forceinline__ uint4 load_bulk_shared_b32x4(const void* row_base, int lane) {
+    const auto* words = reinterpret_cast<const uint32_t*>(row_base);
+    return uint4{words[lane], words[lane + 32], words[lane + 64], words[lane + 96]};
+}
+
+__device__ __forceinline__ uint2 load_bulk_shared_b32x2(const void* row_base, int lane) {
+    const auto* words = reinterpret_cast<const uint32_t*>(row_base);
+    return uint2{words[lane], words[lane + 32]};
+}
+
 __device__ __forceinline__ uint4 load_bulk_remote(const uint4* src) {
     return __ppu_remote_load_bulk_b32x4(src);
 }
@@ -72,8 +82,16 @@ __device__ __forceinline__ void store_bulk(uint4* dst, uint4 value) {
     __ppu_global_stbl_bulk_b32x4(dst, value);
 }
 
+__device__ __forceinline__ void store_bulk_b32x2(uint2* dst, uint2 value) {
+    __ppu_global_stbl_bulk_b32x2(dst, value);
+}
+
 __device__ __forceinline__ void store_bulk_remote(uint4* dst, uint4 value) {
     __ppu_remote_store_bulk_ncp_b32x4(dst, value);
+}
+
+__device__ __forceinline__ void store_bulk_remote_b32x2(uint2* dst, uint2 value) {
+    __ppu_remote_store_bulk_ncp_b32x2(dst, value);
 }
 
 __device__ __forceinline__ void wait_loads(int pending = 0) {

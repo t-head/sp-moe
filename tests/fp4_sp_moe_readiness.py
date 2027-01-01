@@ -3,6 +3,7 @@
 import torch
 import torch.distributed as dist
 
+from sp_moe.jit_kernels.heuristics.fp4_sp_moe import _compact, use_deep_pipeline
 from . import fp4_sp_moe_cases as cases
 from .common import (
     EAGER_REPEATS_PER_VARIANT, FP8FP8PTPCSharedExpert, MODEL_PRESETS, make_workspace,
@@ -118,13 +119,13 @@ def _expected_dispatch(workspace, tokens, height):
     local = workspace.layout.local_experts
     shared = workspace.num_shared_experts
     groups = height // 16
-    if height == 160 or (height == 96 and local <= 8):
+    if height == 160 or (height == 96 and local <= 32):
         return groups, 4 * workspace._plan.dispatch_units
     if height == 192:
         return 6, 8
     if height == 48 and tokens <= 64:
         return groups, 4
-    if workspace.dispatch_ces == 1 and (height == 32 or (height == 48 and not shared)):
+    if workspace.dispatch_ces == 1 and (height == 32 or height == 48):
         return groups, 3 * workspace._plan.dispatch_units
     if height <= 48:
         return groups, min(8, 2 * workspace._plan.dispatch_units)
@@ -144,7 +145,10 @@ def _stripes_ready(workspace, tokens, tiles, routes, height):
     # On wrap each warp claims individual rows and one exit ticket. Otherwise
     # a CTA claims stripe groups until it receives an exit ticket.
     pulls = routes + blocks * 16 if reuse else tiles * groups + blocks
-    width = 128 if height == 192 else 512 if height == 32 else 256
+    narrow_mid = _compact(workspace.layout, workspace.intermediate_hidden) and 8 < workspace.layout.local_experts <= 32
+    deep = use_deep_pipeline(workspace.layout, workspace.intermediate_hidden, bool(workspace.num_shared_experts))
+    width = (128 if (height == 192 or (narrow_mid and height == 32)) else
+             512 if (height == 32 and not deep and workspace.hidden % 512 == 0 and (2 * workspace.intermediate_hidden) % 512 == 0) else 256)
     w1 = 2 * workspace.intermediate_hidden // width
     w2 = workspace.hidden // width
     if not (q[14] == pulls and q[8] >= tiles * w1 and q[15] > tiles * w2 and q[9] == tiles):
