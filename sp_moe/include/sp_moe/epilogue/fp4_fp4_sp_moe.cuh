@@ -44,6 +44,8 @@ __device__ __forceinline__ void shared_activation(const Launch& p, const mma::Ac
         return (g < -88.5f) ? -0.f : isa::round_bf16(g * __ppu_sgmdf(g));
     };
     if constexpr (Coalesce) {
+        if (row_offset >= rows)
+            return;
         float2 w1g[2][2], w1u[2][2];
         #pragma unroll
         for (int tile = 0; tile < 2; ++tile) {
@@ -55,17 +57,23 @@ __device__ __forceinline__ void shared_activation(const Launch& p, const mma::Ac
                 w1u[tile][half] = *reinterpret_cast<const float2*>(p.shared_w1_sf + I + col);
             }
         }
+        float scales[MTiles][2];
+        #pragma unroll
+        for (int m = 0; m < MTiles; ++m) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int row = row_offset + m * TileM + r * 8 + lane / 4;
+                scales[m][r] = row < rows ? p.shared_x_sf[base + row] : 0.f;
+            }
+        }
         const int sub = lane & 3;
         #pragma unroll
         for (int m = 0; m < MTiles; ++m) {
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
-                const int first = row_offset + m * TileM + r * 8;
-                if (first >= rows)
-                    continue;
-                const int row = first + lane / 4;
+                const int row = row_offset + m * TileM + r * 8 + lane / 4;
                 const bool live = row < rows;
-                const float scale = live ? p.shared_x_sf[base + row] : 0.f;
+                const float scale = scales[m][r];
                 uint32_t ps[4];
                 #pragma unroll
                 for (int tile = 0; tile < 2; ++tile) {
@@ -150,11 +158,22 @@ template <int MTiles, bool Coalesce = false>
 __device__ __forceinline__ void shared_store(const Launch& p, const mma::Accumulator (&acc)[MTiles][4],
                                              int rows, int base, int column, int lane, int row_offset = 0) {
     float2 w2sf[Coalesce ? 8 : 1];
+    float scales[Coalesce ? MTiles : 1][2];
     if constexpr (Coalesce) {
+        if (row_offset >= rows)
+            return;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int col = column * 64 + j * 8 + (lane % 4) * 2;
             w2sf[j] = *reinterpret_cast<const float2*>(p.shared_w2_sf + col);
+        }
+        #pragma unroll
+        for (int m = 0; m < MTiles; ++m) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int row = row_offset + m * TileM + lane / 4 + r * 8;
+                scales[m][r] = row < rows ? isa::load_bypass(p.shared_mid_sf + base + row) : 0.f;
+            }
         }
     }
     #pragma unroll
@@ -162,9 +181,11 @@ __device__ __forceinline__ void shared_store(const Launch& p, const mma::Accumul
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
             const int row = row_offset + m * TileM + lane / 4 + r * 8;
-            if (row >= rows)
-                continue;
-            const float scale = isa::load_bypass(p.shared_mid_sf + base + row);
+            if constexpr (!Coalesce) {
+                if (row >= rows)
+                    continue;
+            }
+            const float scale = Coalesce ? scales[m][r] : isa::load_bypass(p.shared_mid_sf + base + row);
             uint32_t pairs[8];
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -179,27 +200,101 @@ __device__ __forceinline__ void shared_store(const Launch& p, const mma::Accumul
                 const float hi = acc[m][j / 2].v[index + 1] * scale * sf.y;
                 pairs[j] = isa::bf16_pair(lo, hi);
             }
-            auto* dst = reinterpret_cast<uint4*>(p.shared_out);
-            dst += int64_t(base + row) * (H / 8) + column * 8 + (lane % 4) * 2;
-            const uint4 v0{pairs[0], pairs[1], pairs[2], pairs[3]};
-            const uint4 v1{pairs[4], pairs[5], pairs[6], pairs[7]};
-            isa::store_bypass(dst, v0);
-            isa::store_bypass(dst + 1, v1);
+            if (!Coalesce || row < rows) {
+                auto* dst = reinterpret_cast<uint4*>(p.shared_out);
+                dst += int64_t(base + row) * (H / 8) + column * 8 + (lane % 4) * 2;
+                const uint4 v0{pairs[0], pairs[1], pairs[2], pairs[3]};
+                const uint4 v1{pairs[4], pairs[5], pairs[6], pairs[7]};
+                isa::store_bypass(dst, v0);
+                isa::store_bypass(dst + 1, v1);
+            }
         }
     }
 }
 
-template <bool First, class Project, bool Coalesce = false>
+template <class Project>
+__device__ __forceinline__ void shared_store_staged(const Launch& p, const typename Project::Result& acc,
+                                                    int rows, int base, int task, uint8_t* memory) {
+    constexpr int TileRows = Project::MWarps * Project::MPanels * TileM;
+    constexpr int Vectors = Project::NWarps * 8;
+    constexpr int StrideV = Vectors + 1;
+    static_assert(Project::ScratchBytes >= TileRows * StrideV * int(sizeof(uint4)));
+    const int tid = threadIdx.x;
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int wn = warp / Project::MWarps;
+    const int column = task + wn;
+    const int row_offset = (warp % Project::MWarps) * TileM * Project::MPanels;
+    float2 w2sf[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int col = column * 64 + j * 8 + (lane % 4) * 2;
+        w2sf[j] = *reinterpret_cast<const float2*>(p.shared_w2_sf + col);
+    }
+    float scales[Project::MPanels][2];
+    #pragma unroll
+    for (int m = 0; m < Project::MPanels; ++m) {
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = row_offset + m * TileM + lane / 4 + r * 8;
+            scales[m][r] = row < rows ? isa::load_bypass(p.shared_mid_sf + base + row) : 0.f;
+        }
+    }
+    auto* stg = reinterpret_cast<uint4*>(memory);
+    isa::sync_tsm();
+    #pragma unroll
+    for (int m = 0; m < Project::MPanels; ++m) {
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = row_offset + m * TileM + lane / 4 + r * 8;
+            const float scale = scales[m][r];
+            uint32_t pairs[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int index = (j & 1) * 4 + 2 * r;
+                const float lo = acc.block[m][j / 2].v[index] * scale * w2sf[j].x;
+                const float hi = acc.block[m][j / 2].v[index + 1] * scale * w2sf[j].y;
+                pairs[j] = isa::bf16_pair(lo, hi);
+            }
+            auto* dst_s = stg + row * StrideV + wn * 8 + (lane % 4) * 2;
+            dst_s[0] = uint4{pairs[0], pairs[1], pairs[2], pairs[3]};
+            dst_s[1] = uint4{pairs[4], pairs[5], pairs[6], pairs[7]};
+        }
+    }
+    isa::sync_tsm();
+    if constexpr (Vectors == 32) {
+        constexpr int Warps = Project::Threads / 32;
+        for (int r = warp; r < rows; r += Warps) {
+            const uint4 v = isa::load_bulk_shared_b32x4(stg + r * StrideV, lane);
+            isa::store_bulk(reinterpret_cast<uint4*>(p.shared_out) + int64_t(base + r) * (H / 8) + task * 8 + lane, v);
+        }
+    } else {
+        static_assert(Vectors == 16);
+        constexpr int Warps = Project::Threads / 32;
+        const int scalar_rows = isa::first_lane(rows);
+        for (int r = isa::first_lane(warp); r < scalar_rows; r += Warps) {
+            const uint2 v = isa::load_bulk_shared_b32x2(stg + r * StrideV, lane);
+            isa::store_bulk_b32x2(reinterpret_cast<uint2*>(p.shared_out + int64_t(base + r) * H + task * 64) + lane, v);
+        }
+    }
+}
+
+template <bool First, class Project, bool Coalesce = false, bool StageStore = Coalesce>
 __device__ __forceinline__ void shared_epilogue(const Launch& p, const typename Project::Result& acc,
-                                                int rows, int base, int task) {
+                                                int rows, int base, int task, uint8_t* memory = nullptr) {
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
     const int logical_column = task + warp / Project::MWarps;
     const int row_offset = (warp % Project::MWarps) * TileM * Project::MPanels;
-    if constexpr (First)
+    if constexpr (First) {
         shared_activation<Project::MPanels, Coalesce>(p, acc.block, rows, base, logical_column, lane, row_offset);
-    else
+    } else if constexpr (StageStore && (Project::MPanels >= 4 || (Project::MPanels == 2 && Project::MWarps == 4)) &&
+                         (Project::NWarps == 2 || Project::NWarps == 4) &&
+                         Project::ScratchBytes >= Project::MWarps * Project::MPanels * TileM * (Project::NWarps * 8 + 1) * int(sizeof(uint4))) {
+        shared_store_staged<Project>(p, acc, rows, base, task, memory);
+    } else {
         shared_store<Project::MPanels, Coalesce>(p, acc.block, rows, base, logical_column, lane, row_offset);
+    }
 }
 
 // Four lanes share one K32 scale. Quantize the FP32 SwiGLU result directly.
@@ -362,10 +457,10 @@ template <int Rows, int NTile, typename Project, bool StagePadding>
 __device__ __forceinline__ void routed_staged_store(const Launch& p, const typename Project::Result& acc,
                                                     int live_rows, int base, int column, uint8_t* memory) {
     constexpr int Vectors = NTile / 8;
-    static_assert(Vectors >= 32 && Vectors % 32 == 0);
-    // Pad row stride by one uint4 (+16B = +4 banks) when scratch allows to
-    // eliminate 8-way TSM bank conflicts on 512B-aligned rows.
-    constexpr int StrideV = (Vectors == 32 && Project::ScratchBytes >= Rows * (Vectors + 1) * int(sizeof(uint4)))
+    static_assert(Vectors == 16 || (Vectors >= 32 && Vectors % 32 == 0));
+    // Pad row stride by one uint4 when scratch allows to avoid shared bank conflicts.
+    constexpr int StrideV = ((Vectors == 16 || Vectors == 32 || Vectors == 64) &&
+                             Project::ScratchBytes >= Rows * (Vectors + 1) * int(sizeof(uint4)))
                                 ? (Vectors + 1) : Vectors;
     const int tid = threadIdx.x;
     const int warp = tid / 32;
@@ -374,6 +469,8 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
     const int warp_n = warp / Project::MWarps;
     static_assert(Project::ScratchBytes >= Rows * StrideV * int(sizeof(uint4)));
     auto* staging = reinterpret_cast<uint4*>(memory);
+    constexpr int Batch = 2;
+    constexpr int WarpsPerBlock = Project::Threads / 32;
     // The staging area overlays the AIU buffers after their last consumer.
     isa::sync_tsm();
     #pragma unroll
@@ -399,8 +496,6 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
             }
         }
     }
-    constexpr int Batch = 2;
-    constexpr int WarpsPerBlock = Project::Threads / 32;
     // Overlap peer-table and return-descriptor bypass loads with the staging barrier.
     const uint64_t low = reinterpret_cast<uint64_t>(p.peers[MaxRanks > 32 ? lane : lane % p.ranks]);
     uint64_t high = 0;
@@ -414,10 +509,16 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
         ? isa::load_bypass(p.return_rows + base + fetch_row) : 0u;
     isa::sync_tsm();
     auto peer_at = [&](int i) {
-        const uint64_t addr = MaxRanks > 32 && i >= 32 ? high : low;
-        const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(addr), i & 31);
-        const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(addr >> 32), i & 31);
-        return reinterpret_cast<uint8_t*>(uint64_t(lo) | (uint64_t(hi) << 32));
+        const uint32_t lo_l = __shfl_sync(0xffffffffu, uint32_t(low), i & 31);
+        const uint32_t hi_l = __shfl_sync(0xffffffffu, uint32_t(low >> 32), i & 31);
+        if constexpr (MaxRanks > 32) {
+            const uint32_t lo_h = __shfl_sync(0xffffffffu, uint32_t(high), i & 31);
+            const uint32_t hi_h = __shfl_sync(0xffffffffu, uint32_t(high >> 32), i & 31);
+            const bool hi_half = i >= 32;
+            return reinterpret_cast<uint8_t*>(
+                uint64_t(hi_half ? lo_h : lo_l) | (uint64_t(hi_half ? hi_h : hi_l) << 32));
+        }
+        return reinterpret_cast<uint8_t*>(uint64_t(lo_l) | (uint64_t(hi_l) << 32));
     };
     const int rank = isa::first_lane(p.rank);
     const int scalar_column = isa::first_lane(column);
@@ -426,18 +527,95 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
     };
     if constexpr (Vectors > 32) {
         // A wide stripe spans multiple contiguous warp transfers to the same peer.
-        for (int row = warp; row < live_rows; row += WarpsPerBlock) {
-            const uint32_t descriptor = descriptor_for(row);
-            const int dst = descriptor >> ReturnPeerShift;
-            const int64_t slot = descriptor & ReturnSlotMask;
-            auto* destination = reinterpret_cast<uint4*>(peer_at(dst) + p.return_offset);
-            destination += slot * (H / 8) + scalar_column * Vectors + lane;
-            #pragma unroll
-            for (int j = 0; j < Vectors; j += 32) {
-                const uint4 payload = isa::load_bulk_shared(staging + row * StrideV + lane + j);
-                comm::store_peer(destination + j, payload, dst == rank);
+        // Issue remote peer stores before local stores with branchless masks.
+        const int owner = desc >> ReturnPeerShift;
+        const uint64_t row_dst = reinterpret_cast<uint64_t>(
+            reinterpret_cast<uint4*>(peer_at(owner) + p.return_offset) +
+            int64_t(desc & ReturnSlotMask) * (H / 8) + scalar_column * Vectors);
+        const uint32_t valid_mask = isa::first_lane(__ballot_sync(0xffffffffu, fetch_row < live_rows));
+        const uint32_t local_mask = isa::first_lane(__ballot_sync(0xffffffffu, fetch_row < live_rows && owner == rank));
+        const uint32_t remote_mask = valid_mask & ~local_mask;
+        const int scalar_warp = isa::first_lane(warp);
+        auto flush_wide = [&](uint32_t mask, auto is_local) {
+            while (mask) {
+                const int idx = isa::first_lane(__ffs(mask) - 1);
+                mask &= mask - 1u;
+                const int row = scalar_warp + idx * WarpsPerBlock;
+                const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(row_dst), idx);
+                const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(row_dst >> 32), idx);
+                auto* dst = reinterpret_cast<uint4*>(uint64_t(lo) | (uint64_t(hi) << 32)) + lane;
+                uint4 payloads[Vectors / 32];
+                #pragma unroll
+                for (int c = 0; c < Vectors / 32; ++c)
+                    payloads[c] = isa::load_bulk_shared_b32x4(staging + row * StrideV + c * 32, lane);
+                #pragma unroll
+                for (int c = 0; c < Vectors / 32; ++c) {
+                    if constexpr (decltype(is_local)::value)
+                        isa::store_bulk(dst + c * 32, payloads[c]);
+                    else
+                        isa::store_bulk_remote(dst + c * 32, payloads[c]);
+                }
             }
-        }
+        };
+        flush_wide(remote_mask, std::false_type{});
+        flush_wide(local_mask, std::true_type{});
+        return;
+    }
+    if constexpr (Vectors == 16 || Rows <= WarpsPerBlock * 32) {
+        // Pre-resolve each lane's destination row address and split warp rows into
+        // branchless remote and local bitmasks (issuing remote stores first).
+        const int owner = desc >> ReturnPeerShift;
+        const uint64_t row_dst = reinterpret_cast<uint64_t>(
+            reinterpret_cast<uint4*>(peer_at(owner) + p.return_offset) +
+            int64_t(desc & ReturnSlotMask) * (H / 8) + scalar_column * Vectors);
+        const uint32_t valid_mask = isa::first_lane(__ballot_sync(0xffffffffu, fetch_row < live_rows));
+        const uint32_t local_mask = isa::first_lane(__ballot_sync(0xffffffffu, fetch_row < live_rows && owner == rank));
+        const uint32_t remote_mask = valid_mask & ~local_mask;
+        const int scalar_warp = isa::first_lane(warp);
+        auto flush_mask = [&](uint32_t mask, auto is_local) {
+            auto load_one = [&](int idx) {
+                const int row = scalar_warp + isa::first_lane(idx) * WarpsPerBlock;
+                if constexpr (Vectors == 16)
+                    return isa::load_bulk_shared_b32x2(staging + row * StrideV, lane);
+                else
+                    return isa::load_bulk_shared_b32x4(staging + row * StrideV, lane);
+            };
+            auto store_one = [&](int idx, auto payload) {
+                const int sidx = isa::first_lane(idx);
+                const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(row_dst), sidx);
+                const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(row_dst >> 32), sidx);
+                const uint64_t addr = uint64_t(lo) | (uint64_t(hi) << 32);
+                if constexpr (Vectors == 16) {
+                    auto* dst = reinterpret_cast<uint2*>(addr) + lane;
+                    if constexpr (decltype(is_local)::value)
+                        isa::store_bulk_b32x2(dst, payload);
+                    else
+                        isa::store_bulk_remote_b32x2(dst, payload);
+                } else {
+                    auto* dst = reinterpret_cast<uint4*>(addr) + lane;
+                    if constexpr (decltype(is_local)::value)
+                        isa::store_bulk(dst, payload);
+                    else
+                        isa::store_bulk_remote(dst, payload);
+                }
+            };
+            while (mask & (mask - 1u)) {
+                const int i0 = isa::first_lane(__ffs(mask) - 1);
+                mask &= mask - 1u;
+                const int i1 = isa::first_lane(__ffs(mask) - 1);
+                mask &= mask - 1u;
+                const auto p0 = load_one(i0);
+                const auto p1 = load_one(i1);
+                store_one(i0, p0);
+                store_one(i1, p1);
+            }
+            if (mask) {
+                const int i0 = isa::first_lane(__ffs(mask) - 1);
+                store_one(i0, load_one(i0));
+            }
+        };
+        flush_mask(remote_mask, std::false_type{});
+        flush_mask(local_mask, std::true_type{});
         return;
     }
     auto scatter_row = [&](int destination_rank, int64_t slot, uint4 payload) {
@@ -451,19 +629,17 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
         uint4 payloads[Batch];
         #pragma unroll
         for (int i = 0; i < Batch; ++i) {
-            const int source_row = row + i * WarpsPerBlock;
-            descriptors[i] = descriptor_for(source_row);
-            payloads[i] = isa::load_bulk_shared(staging + source_row * StrideV + lane);
+            descriptors[i] = descriptor_for(row + i * WarpsPerBlock);
+            payloads[i] = isa::load_bulk_shared_b32x4(staging + (row + i * WarpsPerBlock) * StrideV, lane);
         }
         #pragma unroll
         for (int i = 0; i < Batch; ++i)
-            scatter_row(descriptors[i] >> ReturnPeerShift,
-                        int64_t(descriptors[i] & ReturnSlotMask), payloads[i]);
+            scatter_row(descriptors[i] >> ReturnPeerShift, int64_t(descriptors[i] & ReturnSlotMask), payloads[i]);
     }
     for (; row < live_rows; row += WarpsPerBlock) {
         const uint32_t descriptor = descriptor_for(row);
-        const uint4 payload = isa::load_bulk_shared(staging + row * StrideV + lane);
-        scatter_row(descriptor >> ReturnPeerShift, int64_t(descriptor & ReturnSlotMask), payload);
+        scatter_row(descriptor >> ReturnPeerShift, int64_t(descriptor & ReturnSlotMask),
+                    isa::load_bulk_shared_b32x4(staging + row * StrideV, lane));
     }
 }
 
@@ -476,25 +652,26 @@ __device__ __forceinline__ void quantize_shared_row(const Launch& p, int row) {
     const auto* src = reinterpret_cast<const uint4*>(p.shared_act + int64_t(row) * I);
     // Keep each BF16 pair packed across the maximum reduction.
     // Expand it again only when the row scale is ready.
+    constexpr bool BulkRow = (Vecs % 32 == 0);
     uint4 values[Quads];
-    float maximum = 1.e-10f;
+    uint32_t peak_bf16 = 0u;
     #pragma unroll
     for (int i = 0; i < Quads; ++i) {
         const int idx = i * 32 + lane;
-        if (idx >= Vecs)
-            continue;
-        const uint4 raw = isa::load_bypass(src + idx);
+        if constexpr (!BulkRow) {
+            if (idx >= Vecs)
+                continue;
+        }
+        const uint4 raw = BulkRow ? isa::load_bulk(src + idx) : isa::load_bypass(src + idx);
         values[i] = raw;
         const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float lo = __uint_as_float(w[k] << 16);
-            const float hi = __uint_as_float(w[k] & 0xffff0000u);
-            maximum = fmaxf(maximum, fmaxf(fabsf(lo), fabsf(hi)));
-        }
+        for (int k = 0; k < 4; ++k)
+            peak_bf16 = max(peak_bf16, max(w[k] & 0x7fffu, (w[k] >> 16) & 0x7fffu));
     }
     for (int mask = 16; mask; mask /= 2)
-        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, mask));
+        peak_bf16 = max(peak_bf16, __shfl_xor_sync(0xffffffffu, peak_bf16, mask));
+    const float maximum = fmaxf(__uint_as_float(peak_bf16 << 16), 1.e-10f);
     const float scale = maximum * (1.f / 448.f);
     const float inverse = 1.f / scale;
     if (lane == 0)
@@ -503,15 +680,31 @@ __device__ __forceinline__ void quantize_shared_row(const Launch& p, int row) {
     #pragma unroll
     for (int i = 0; i < Quads; ++i) {
         const int idx = i * 32 + lane;
-        if (idx < Vecs) {
+        if (BulkRow || idx < Vecs) {
             const uint4 raw = values[i];
-            auto pack = [inverse](uint32_t pair) {
+            auto pack = [inverse](uint32_t pair) -> uint32_t {
                 const float lo = __uint_as_float(pair << 16);
                 const float hi = __uint_as_float(pair & 0xffff0000u);
                 return isa::fp8_pair(lo * inverse, hi * inverse);
             };
-            const uint2 out_u2{pack(raw.x) | (pack(raw.y) << 16), pack(raw.z) | (pack(raw.w) << 16)};
-            isa::store_bypass(mid + idx, out_u2);
+            const uint32_t lo_pair = pack(raw.x) | (pack(raw.y) << 16);
+            const uint32_t hi_pair = pack(raw.z) | (pack(raw.w) << 16);
+            if constexpr (BulkRow) {
+                // load_bulk_b32x4 delivers SoA words {lane, lane+32, lane+64, lane+96};
+                // repack into SoA u32 pairs {lane, lane+32} for store_bulk_b32x2.
+                const int src0 = (lane & 15) * 2;
+                const uint32_t a0 = __shfl_sync(0xffffffffu, lo_pair, src0);
+                const uint32_t a1 = __shfl_sync(0xffffffffu, lo_pair, src0 + 1);
+                const uint32_t b0 = __shfl_sync(0xffffffffu, hi_pair, src0);
+                const uint32_t b1 = __shfl_sync(0xffffffffu, hi_pair, src0 + 1);
+                const uint32_t out_x = lane < 16 ? ((a0 & 0xffffu) | (a1 << 16))
+                                                 : ((a0 >> 16) | (a1 & 0xffff0000u));
+                const uint32_t out_y = lane < 16 ? ((b0 & 0xffffu) | (b1 << 16))
+                                                 : ((b0 >> 16) | (b1 & 0xffff0000u));
+                isa::store_bulk_b32x2(mid + idx, uint2{out_x, out_y});
+            } else {
+                isa::store_bypass(mid + idx, uint2{lo_pair, hi_pair});
+            }
         }
     }
 }
@@ -583,17 +776,19 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         }
     };
 
-    auto issue_loads = [&](int idx, uint32_t valid, uint4 (&dst)[TopK], uint4& sdst) {
+    auto issue_loads = [&](int idx, uint32_t valid, uint4 (&dst)[TopK], uint4& sdst, bool skip_shared = false) {
         const int token = idx / ChunksPerRow;
         const int chunk = idx % ChunksPerRow;
         const int64_t first_route = int64_t(token) * TopK;
         const int64_t chunk_vec_base = int64_t(chunk) * 32;
         if constexpr (!PrefetchShared) {
-            if (has_shared) {
-                const uint4* ssrc = reinterpret_cast<const uint4*>(p.shared_out) + int64_t(token) * (H / 8) + chunk_vec_base;
-                sdst = isa::load_bulk(ssrc + lane);
-            } else {
-                sdst = {0u, 0u, 0u, 0u};
+            if (!skip_shared) {
+                if (has_shared) {
+                    const uint4* ssrc = reinterpret_cast<const uint4*>(p.shared_out) + int64_t(token) * (H / 8) + chunk_vec_base;
+                    sdst = isa::load_bulk(ssrc + lane);
+                } else {
+                    sdst = {0u, 0u, 0u, 0u};
+                }
             }
         }
         if (valid == DenseMask) {
@@ -620,31 +815,49 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
         const int token = idx / ChunksPerRow;
         const int chunk = idx % ChunksPerRow;
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        #pragma unroll
-        for (int slot = 0; slot < TopK; ++slot) {
-            if (!(valid & (1u << slot)))
-                continue;
-            const float wt = prefetched[slot];
-            const uint32_t w[4] = {src[slot].x, src[slot].y, src[slot].z, src[slot].w};
+        if (valid == DenseMask) {
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float lo = isa::unpack_bf16(w[i], 0);
-                const float hi = isa::unpack_bf16(w[i], 1);
-                acc[2 * i] += lo * wt;
-                acc[2 * i + 1] += hi * wt;
+            for (int slot = 0; slot < TopK; ++slot) {
+                const float wt = prefetched[slot];
+                const uint32_t w[4] = {src[slot].x, src[slot].y, src[slot].z, src[slot].w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float lo = isa::unpack_bf16(w[i], 0);
+                    const float hi = isa::unpack_bf16(w[i], 1);
+                    acc[2 * i] += lo * wt;
+                    acc[2 * i + 1] += hi * wt;
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int slot = 0; slot < TopK; ++slot) {
+                if (!(valid & (1u << slot)))
+                    continue;
+                const float wt = prefetched[slot];
+                const uint32_t w[4] = {src[slot].x, src[slot].y, src[slot].z, src[slot].w};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float lo = isa::unpack_bf16(w[i], 0);
+                    const float hi = isa::unpack_bf16(w[i], 1);
+                    acc[2 * i] += lo * wt;
+                    acc[2 * i + 1] += hi * wt;
+                }
             }
         }
         const uint32_t sw[4] = {svec.x, svec.y, svec.z, svec.w};
         uint32_t pairs[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            // Adding a dummy +0 would erase routed BF16 negative zeros.
-            float lo = acc[2 * i], hi = acc[2 * i + 1];
-            if (has_shared) {
-                lo = isa::round_bf16(lo) + isa::unpack_bf16(sw[i], 0);
-                hi = isa::round_bf16(hi) + isa::unpack_bf16(sw[i], 1);
+        if (has_shared) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float lo = isa::round_bf16(acc[2 * i]) + isa::unpack_bf16(sw[i], 0);
+                const float hi = isa::round_bf16(acc[2 * i + 1]) + isa::unpack_bf16(sw[i], 1);
+                pairs[i] = isa::bf16_pair(lo, hi);
             }
-            pairs[i] = isa::bf16_pair(lo, hi);
+        } else {
+            // Adding a dummy +0 would erase routed BF16 negative zeros.
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                pairs[i] = isa::bf16_pair(acc[2 * i], acc[2 * i + 1]);
         }
         const int src_l = ((lane & 3) << 3) | (((lane >> 4) & 1) << 2) | ((lane >> 2) & 3);
         uint4 out_vec;
@@ -676,14 +889,21 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
 
     auto combine_chunk = [&](int cur_idx) {
         uint4 buf[TopK];
-        uint4 s0;
-        // Routing weights are local. Fetch them before waiting for peer returns.
+        uint4 s0{0u, 0u, 0u, 0u};
+        // Routing weights and shared-expert outputs are local. Fetch them
+        // before waiting for peer returns.
+        const int cur_token = cur_idx / ChunksPerRow;
         float route_weights[TopK];
         #pragma unroll
         for (int slot = 0; slot < TopK; ++slot)
-            route_weights[slot] = weights[int64_t(cur_idx / ChunksPerRow) * TopK + slot];
+            route_weights[slot] = weights[int64_t(cur_token) * TopK + slot];
+        if (has_shared) {
+            const uint4* ssrc = reinterpret_cast<const uint4*>(p.shared_out) +
+                                int64_t(cur_token) * (H / 8) + int64_t(cur_idx % ChunksPerRow) * 32;
+            s0 = isa::load_bulk(ssrc + lane);
+        }
         const uint32_t cur_valid = get_valid(cur_idx);
-        issue_loads(cur_idx, cur_valid, buf, s0);
+        issue_loads(cur_idx, cur_valid, buf, s0, true);
         isa::wait_loads();
         reduce_and_store(cur_idx, route_weights, cur_valid, buf, s0);
     };
@@ -706,9 +926,15 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
                 #pragma unroll
                 for (int pass = 0; pass < Passes; ++pass)
                     s[pass] = isa::load_bulk(local + (warp + pass * WarpsPerBlock) * 32 + lane);
+            } else if (has_shared) {
+                // Overlap the first shared-output fragment load with peer wait.
+                const auto* local = reinterpret_cast<const uint4*>(p.shared_out) + int64_t(token) * (H / 8);
+                s[0] = isa::load_bulk(local + warp * 32 + lane);
+            } else {
+                s[0] = {0u, 0u, 0u, 0u};
             }
             const uint32_t cur_valid = get_valid(base_idx);
-            issue_loads(base_idx, cur_valid, buf[0], s[0]);
+            issue_loads(base_idx, cur_valid, buf[0], s[0], true);
             if (Passes > 1 && cur_valid == DenseMask) {
                 issue_loads(base_idx + WarpsPerBlock, cur_valid, buf[1], s[1]);
                 #pragma unroll

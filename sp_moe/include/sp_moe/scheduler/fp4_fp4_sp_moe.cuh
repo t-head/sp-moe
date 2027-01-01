@@ -30,6 +30,8 @@ constexpr bool FewExperts = CompactDecode && CompactExperts <= 8;
 // One warp builds both the expert and row prefixes.
 constexpr bool CanOrderExperts = CompactDecode && CompactExperts <= 32;
 constexpr bool DeepPipeline = SP_MOE_DEEP_PIPELINE;
+// Use a narrow 2-warp M32 N128 tile for mid-sized compact local expert counts (9..32).
+constexpr bool NarrowMidN128 = CompactDecode && CompactExperts > 8 && CompactExperts <= 32;
 // The header reserves at least eight peers. Only use CompactExperts for
 // this schedule when it matches the actual number of experts per rank.
 constexpr bool TallRoutedGate = SP_MOE_RANKS == CompactRanks && FewExperts &&
@@ -40,7 +42,7 @@ constexpr int dispatch_threads = !CompactDecode ? 512 : 32 * (
     Rows == 16 ? 8 : Rows == 32 ? 24 : 32);
 
 template <int Height>
-constexpr int short_rows = Height == 48 ? 32 : Height == 192 ? 128 :
+constexpr int short_rows = Height == 48 || Height == 64 ? 32 : Height == 192 ? 128 :
                            Height == 96 || Height == 128 ? Height - 32 : Height;
 
 // When two short projections cover the expert, move the split point
@@ -74,7 +76,8 @@ constexpr int slot_rows = Height == 16 && CompactDecode ? (CompactExperts > 32 ?
                           Height == 192 && CanOrderExperts ? 160 : Height;
 
 template <int Rows>
-constexpr int tile_n = Rows == 16 || (Rows == 192 && !CanOrderExperts) ? 128 :
+constexpr int tile_n = Rows == 16 || (Rows == 192 && !CanOrderExperts) ||
+                       (NarrowMidN128 && Rows == 32) ? 128 :
                        Rows == 32 && !DeepPipeline && H % 512 == 0 && (2 * I) % 512 == 0 ? 512 : 256;
 
 // Size each slot for the narrowest W1 task.
@@ -159,9 +162,10 @@ inline int routed_rows(const Launch& p) {
     if constexpr (CompactDecode) {
         if (p.ranks == CompactRanks) {
             const int rows = (t * TopK + CompactExperts - 1) / CompactExperts;
-            if (rows <= 4 || (!FewExperts && p.shared_x && rows <= 8 && t <= 32)) return 16;
-            // M32 uses N256 with the deep pipeline and N512 otherwise.
-            if (rows <= 16 && (DeepPipeline || (!FewExperts && (!p.shared_x || t > 32)))) return 32;
+            if (rows <= 4 || (!FewExperts && !NarrowMidN128 && p.shared_x && rows <= 8 && t <= 32)) return 16;
+            // M32 uses N128 on NarrowMidN128, N256 with the deep pipeline, and N512 otherwise.
+            if (rows <= (CompactRanks >= 32 && NarrowMidN128 && CompactExperts <= 12 ? 12 : 16) &&
+                (DeepPipeline || NarrowMidN128 || (!FewExperts && (!p.shared_x || t > 32)))) return 32;
             if (!FewExperts && rows <= 32) return 48;
             if (rows <= 48) return 64;
             if constexpr (TallRoutedGate) {
@@ -182,10 +186,11 @@ inline int routed_rows(const Launch& p) {
                 return rows > 2 * 128 - TileM && rows <= 3 * 96 - TileM ? 96 : 128;
             // Once the average fills M128, skew often adds a second weight
             // load. Leave two M16 panels of headroom in the taller gate.
-            if (CanOrderExperts && rows >= 128 && rows <= 192 - 2 * TileM)
+            constexpr int tall = slot_rows<192>;
+            if (CanOrderExperts && rows >= 128 && rows <= tall - 2 * TileM)
                 return 192;
-            // With SE, fewer routed slots are available. Use M192 when it saves a tile.
-            if (!p.shared_x || (rows + 127) / 128 == (rows + 191) / 192) return 128;
+            // With SE, fewer routed slots are available. Use the taller slot when it saves a tile.
+            if (!p.shared_x || (rows + 127) / 128 == (rows + tall - 1) / tall) return 128;
             return 192;
         }
     }
