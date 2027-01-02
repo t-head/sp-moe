@@ -71,7 +71,8 @@ def _source_hash(source: str) -> str:
 
 def compile_kernel(entry: str, source: str, defines: tuple[str, ...], cache: Path) -> Path:
     """Publish a complete source and library pair for each specialization."""
-    flags = _FLAGS + (('-Xllvm=-ppu-pref-mma-reuse=true',) if entry == 'fp4_fp4_sp_moe' else ())
+    flags = _FLAGS + (('-Xllvm=-ppu-pref-mma-reuse=true', '-Xllvm=-ppu-simt-branch=false')
+                      if entry == 'fp4_fp4_sp_moe' else ())
     # Compiler identity and internal headers stay fixed for this process.
     with _INIT_LOCK:
         compiler, version = _compiler()

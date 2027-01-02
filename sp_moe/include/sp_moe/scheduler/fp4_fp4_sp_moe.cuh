@@ -164,7 +164,7 @@ inline int routed_rows(const Launch& p) {
             const int rows = (t * TopK + CompactExperts - 1) / CompactExperts;
             if (rows <= 4 || (!FewExperts && !NarrowMidN128 && p.shared_x && rows <= 8 && t <= 32)) return 16;
             // M32 uses N128 on NarrowMidN128, N256 with the deep pipeline, and N512 otherwise.
-            if (rows <= (CompactRanks >= 32 && NarrowMidN128 && CompactExperts <= 12 ? 12 : 16) &&
+            if (rows <= (NarrowMidN128 && CompactExperts <= 12 ? 6 : 16) &&
                 (DeepPipeline || NarrowMidN128 || (!FewExperts && (!p.shared_x || t > 32)))) return 32;
             if (!FewExperts && rows <= 32) return 48;
             if (rows <= 48) return 64;

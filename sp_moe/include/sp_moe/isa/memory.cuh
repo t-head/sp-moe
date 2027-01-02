@@ -64,14 +64,23 @@ __device__ __forceinline__ uint4 load_bulk_shared(const uint4* src) {
     return __ppu_shared_load_bulk_b32x4(src);
 }
 
+template <class T>
+__device__ __forceinline__ T* uniform_shared_base(T* ptr) {
+    const uint64_t addr = reinterpret_cast<uint64_t>(ptr);
+    return reinterpret_cast<T*>(uint64_t(__ppu_read_firstlane(uint32_t(addr))) |
+                                (uint64_t(__ppu_read_firstlane(uint32_t(addr >> 32))) << 32));
+}
+
 __device__ __forceinline__ uint4 load_bulk_shared_b32x4(const void* row_base, int lane) {
-    const auto* words = reinterpret_cast<const uint32_t*>(row_base);
-    return uint4{words[lane], words[lane + 32], words[lane + 64], words[lane + 96]};
+    return __ppu_shared_load_bulk_b32x4(reinterpret_cast<const uint4*>(uniform_shared_base(row_base)) + lane);
 }
 
 __device__ __forceinline__ uint2 load_bulk_shared_b32x2(const void* row_base, int lane) {
-    const auto* words = reinterpret_cast<const uint32_t*>(row_base);
-    return uint2{words[lane], words[lane + 32]};
+    return __ppu_shared_load_bulk_b32x2(reinterpret_cast<const uint2*>(uniform_shared_base(row_base)) + lane);
+}
+
+__device__ __forceinline__ void store_bulk_shared_b32x4(void* row_base, int lane, uint4 value) {
+    __ppu_shared_store_bulk_b32x4(reinterpret_cast<uint4*>(uniform_shared_base(row_base)) + lane, value);
 }
 
 __device__ __forceinline__ uint4 load_bulk_remote(const uint4* src) {
