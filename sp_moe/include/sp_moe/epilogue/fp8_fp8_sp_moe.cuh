@@ -1162,10 +1162,10 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
             uint4 buf[2][TopK];
             uint4 s[2];
             if constexpr (PrefetchShared) {
-                static_assert(Passes >= 2);
+                constexpr int PrefetchPasses = Passes < 2 ? Passes : 2;
                 const auto* local = reinterpret_cast<const uint4*>(p.shared_out) + int64_t(token) * (H / 8);
                 #pragma unroll
-                for (int pass = 0; pass < 2; ++pass)
+                for (int pass = 0; pass < PrefetchPasses; ++pass)
                     s[pass] = isa::load_bulk(local + (warp + pass * WarpsPerBlock) * 32 + lane);
             } else if (has_shared) {
                 const auto* local = reinterpret_cast<const uint4*>(p.shared_out) + int64_t(token) * (H / 8);

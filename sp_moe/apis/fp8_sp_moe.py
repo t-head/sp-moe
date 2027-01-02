@@ -31,7 +31,8 @@ def fp8_fp8_sp_moe(y, l1_weights, l2_weights, sym_buffer,
     Pass (BF16 hidden states, int64 top-k IDs, FP32 weights) as routed_inputs
     to quantize during dispatch, or stage FP8 inputs in sym_buffer.
     Keep routed_inputs disjoint from the active rows of sym_buffer.x and
-    sym_buffer.x_sf. In both modes, y must not overlap the active routes.
+    sym_buffer.x_sf. In both modes, y must not overlap the active routes,
+    sym_buffer.x[:T], sym_buffer.x_sf[:T] or _returns[:T].
     """
     if not isinstance(sym_buffer, FP8SPSymmBuffer):
         raise TypeError('fp8_fp8_sp_moe requires FP8SPSymmBuffer')

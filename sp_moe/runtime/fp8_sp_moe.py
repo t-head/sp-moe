@@ -52,20 +52,28 @@ class FP8SPSymmBuffer:
                 or activation != 'swiglu' or num_shared_experts not in (0, 1)):
             raise ValueError('invalid decode capacity, EP size, activation or shared-expert configuration')
         has_shared = bool(num_shared_experts)
-        if shared_fp8_fp8_ptpc is not None:
-            if not has_shared and shared_fp8_fp8_ptpc:
+        if shared_fp8_fp8_ptpc is not None and not isinstance(shared_fp8_fp8_ptpc, bool):
+            raise TypeError('shared_fp8_fp8_ptpc must be a bool or None')
+        explicit_shared = normalize_quantization(shared_quantization) if shared_quantization is not None else None
+        if not has_shared:
+            if shared_fp8_fp8_ptpc is True:
                 raise ValueError('shared_fp8_fp8_ptpc=True requires num_shared_experts=1')
-            if has_shared and not shared_fp8_fp8_ptpc and shared_quantization is None and not blockwise:
-                raise ValueError('num_shared_experts=1 requires shared expert quantization')
-        if has_shared:
-            if shared_quantization is not None:
-                shared_quant = normalize_quantization(shared_quantization)
-            elif shared_fp8_fp8_ptpc is True:
-                shared_quant = 'channelwise'
-            else:
-                shared_quant = quant
-        else:
+            if explicit_shared is not None:
+                raise ValueError('shared_quantization requires num_shared_experts=1')
             shared_quant = None
+        else:
+            if shared_fp8_fp8_ptpc is True:
+                if explicit_shared is not None and explicit_shared != 'channelwise':
+                    raise ValueError("shared_fp8_fp8_ptpc=True conflicts with shared_quantization='blockwise'")
+                shared_quant = 'channelwise'
+            elif shared_fp8_fp8_ptpc is False:
+                if explicit_shared == 'channelwise':
+                    raise ValueError("shared_fp8_fp8_ptpc=False conflicts with shared_quantization='channelwise'")
+                if explicit_shared is None and not blockwise:
+                    raise ValueError('num_shared_experts=1 requires shared expert quantization')
+                shared_quant = 'blockwise'
+            else:
+                shared_quant = explicit_shared if explicit_shared is not None else quant
         shared_blockwise = shared_quant == 'blockwise'
         if torch.cuda.is_current_stream_capturing():
             raise ValueError('allocate the workspace outside graph capture')

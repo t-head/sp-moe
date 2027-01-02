@@ -41,7 +41,10 @@ def _sp_scratch(workspace, tokens, prepacked=False):
     if not prepacked:
         bufs = [workspace.x.view(torch.uint8), workspace.x_sf.view(torch.uint8), *bufs]
     bufs.append(workspace._returns[:tokens])
-    bufs.extend(t[:tokens] for t in workspace._shared_scratch if t is not None)
+    for idx, t in enumerate(workspace._shared_scratch):
+        if t is None:
+            continue
+        bufs.append(t[:, :tokens] if (workspace._shared_blockwise and idx == 2) else t[:tokens])
     return tuple(bufs)
 
 
@@ -52,7 +55,7 @@ def _check_fp8_decode_errors(y, weights, workspace, stats, shared_w):
     h, k = y.size(1), workspace.topk_idx.size(1)
     output = y.new_empty((1, h))
     ids, scores = workspace.topk_idx[:1], workspace.topk_weights[:1]
-    x_off, sf_off, ids_off = workspace._offsets[:3]
+    x_off, sf_off, ids_off, _, ret_off = workspace._offsets[:5]
     tail = x_off + workspace.x[:1].nbytes - 8
 
     def row(offset, dtype, width):
@@ -65,6 +68,12 @@ def _check_fp8_decode_errors(y, weights, workspace, stats, shared_w):
         (output, (output, output.view(ids.dtype)[:, :k], scores)),
         (output, (output, ids, output.view(scores.dtype)[:, :k])),
         (row(ids_off, y.dtype, h), None),
+        (row(x_off, y.dtype, h), None),
+        (row(sf_off, y.dtype, h), None),
+        (row(ret_off, y.dtype, h), None),
+        (row(x_off, y.dtype, h), (output, ids, scores)),
+        (row(sf_off, y.dtype, h), (output, ids, scores)),
+        (row(ret_off, y.dtype, h), (output, ids, scores)),
     )
     se_kwargs = {'shared_l1_weights': shared_w[0], 'shared_l2_weights': shared_w[1]}
     with torch.cuda.graph(torch.cuda.CUDAGraph()):

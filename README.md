@@ -158,6 +158,8 @@ w8_buf = sp_moe.get_symm_buffer_for_fp8_sp_moe(
 )
 w8_w1, w8_w2 = sp_moe.transform_weights_for_fp8_sp_moe(l1_weights, l2_weights, quantization='ptpc')
 w8_sw1, w8_sw2 = sp_moe.transform_weights_for_fp8_sp_moe(shared_l1_weights, shared_l2_weights, quantization='ptpc')
+w8_buf.shared_x[:T].copy_(shared_x_fp8)
+w8_buf.shared_x_sf[:T].copy_(shared_x_sf)
 sp_moe.fp8_fp8_sp_moe(
     y, w8_w1, w8_w2, w8_buf,
     shared_l1_weights=w8_sw1, shared_l2_weights=w8_sw2,

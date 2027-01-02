@@ -101,13 +101,15 @@ class FP8SPPlan final {
         const Range ids{p.topk_idx, tokens * topk * sizeof(*p.topk_idx)};
         const Range weights{p.topk_weights, tokens * topk * sizeof(*p.topk_weights)};
         const Range output{p.out, elements * sizeof(*p.out)};
-        if (output.overlaps(ids) || output.overlaps(weights))
-            throw py::value_error("y must not overlap topk_idx or topk_weights");
+        const Range x{buffer + p.x_offset, elements};
+        const size_t sf_elems = blockwise ? (tokens * (hidden / 128)) : tokens;
+        const Range sf{buffer + p.sf_offset, sf_elems * sizeof(float)};
+        const Range returns{buffer + p.return_offset, tokens * topk * hidden * sizeof(bf16)};
+        if (output.overlaps(ids) || output.overlaps(weights) ||
+            output.overlaps(x) || output.overlaps(sf) || output.overlaps(returns))
+            throw py::value_error("y must not overlap topk_idx, topk_weights, buffer.x[:T], buffer.x_sf[:T] or _returns[:T]");
 
         if (p.input) {
-            const Range x{buffer + p.x_offset, elements};
-            const size_t sf_elems = blockwise ? (tokens * (hidden / 128)) : tokens;
-            const Range sf{buffer + p.sf_offset, sf_elems * sizeof(float)};
             auto overlaps_packed = [&](Range src) { return src.overlaps(x) || src.overlaps(sf); };
             if (overlaps_packed({p.input, elements * sizeof(*p.input)}) ||
                 overlaps_packed(ids) || overlaps_packed(weights))
