@@ -4,7 +4,7 @@ SP MoE accelerates mixture-of-experts inference with low-precision decode and re
 
 SP MoE assigns token dispatch and expert computation to separate compute engine partitions. As soon as a tile is ready, a thread block can start computing it while other tokens are still in transit. Blocks that finish early can claim pending tiles from a shared queue on the same PPU.
 
-Both operators ship in one Python wheel and JIT-compile their kernels on first use.
+All three operators ship in one Python wheel and JIT-compile their kernels on first use.
 
 See the [accuracy and performance guide](docs/README.md) for reference checks, readiness tests and benchmarks.
 
@@ -19,6 +19,8 @@ Both operators use MXFP4 routed weights, apply SwiGLU and write BF16 results. Th
 **`fp4_fp4_sp_moe`** runs W4A4 routed experts with one UE8M0 activation scale per 32 values. Dispatch can pack BF16 inputs on the source rank before publishing routes. With compact routing, routed compute blocks help pack inputs while waiting for routing metadata. W1 quantizes FP32 SwiGLU results to MXFP4 in groups of 32. W2 consumes each fragment as it becomes ready. Combine weights the returned BF16 rows and accumulates in FP32.
 
 ![W4A4 dispatch, routed and shared expert computation, and Combine](assets/fp4_fp4_sp_moe.png)
+
+**`fp8_fp8_sp_moe`** runs W8A8 (E4M3 × E4M3) routed experts and optional fused W8A8 shared experts in either PTPC (`quantization='channelwise'` / `'ptpc'`, per-token activation scales × per-channel weight scales) or Blockwise (`quantization='blockwise'`, 1×128 activation scales × 128×128 weight scales) quantization. In blockwise mode, W1 fuses SwiGLU and 1×128 FP8 requantization in-CTA without an intermediate BF16 round-trip. An optional `shared_quantization` parameter allows matching or mixing routed and shared-expert quantization modes.
 
 ## Quick start
 
@@ -59,6 +61,10 @@ The public entry points are exported from `sp_moe`. Use the workspace, weight tr
 | `fp4_fp4_sp_moe` | Write W4A4 routed output and the optional shared expert contribution into `y`. |
 | `get_symm_buffer_for_fp4_sp_moe` | Allocate and rendezvous the W4A4 workspace across ranks. |
 | `transform_weights_for_fp4_sp_moe` | Pack routed MXFP4 or shared FP8 weights for W4A4 decode. |
+| `FP8SPSymmBuffer` | Own W8A8 (PTPC or blockwise) input views, peer addresses, streams and workspace storage. |
+| `fp8_fp8_sp_moe` | Write W8A8 routed output and the optional fused W8A8 PTPC or blockwise shared expert contribution into `y`. |
+| `get_symm_buffer_for_fp8_sp_moe` | Allocate and rendezvous the W8A8 workspace (`quantization`, optional `shared_quantization`). |
+| `transform_weights_for_fp8_sp_moe` | Pack routed or shared E4M3 weights for W8A8 PTPC or blockwise decode. |
 
 ### Input contract
 
@@ -70,10 +76,12 @@ Let `H` and `I` be the hidden and intermediate sizes, `E` the total number of ro
 | `buffer.x_sf[:T]` for W4A8 | `[T, 1]` | `torch.float32` |
 | `buffer.x[:T]` for W4A4 | `[T, H / 2]` | `torch.uint8`, two E2M1 values per byte |
 | `buffer.x_sf[:T]` for W4A4 | `[T, H / 32]` | `torch.uint8`, UE8M0 scales |
+| `buffer.x[:T]` for W8A8 | `[T, H]` | `torch.float8_e4m3fn` |
+| `buffer.x_sf[:T]` for W8A8 | `[T, 1]` (PTPC) or `[T, H / 128]` (blockwise) | `torch.float32` |
 | `buffer.topk_idx[:T]` | `[T, topk]` | `torch.int64`, global expert IDs |
 | `buffer.topk_weights[:T]` | `[T, topk]` | `torch.float32` |
 | `buffer.shared_x[:T]` (optional) | `[T, H]` | `torch.float8_e4m3fn` |
-| `buffer.shared_x_sf[:T]` (optional) | `[T, 1]` | `torch.float32` |
+| `buffer.shared_x_sf[:T]` (optional) | `[T, 1]` (PTPC) or `[T, H / 128]` (W8A8 blockwise SE) | `torch.float32` |
 | `y` | `[T, H]` | Contiguous `torch.bfloat16` |
 | `cumulative_local_expert_recv_stats` (optional) | `[E / P]` | Contiguous `torch.int32`, zero before a new accumulation interval |
 
@@ -85,6 +93,8 @@ Pass W1 (gate followed by up) and W2 (down) to the weight transform as `(values,
 | --- | --- | --- |
 | Routed MXFP4 | `uint8 [E / P, N, K / 2]` | `uint8 [E / P, N, K / 32]`, UE8M0 |
 | Shared FP8 | `float8_e4m3fn [N, K]` | `float32 [N, 1]`, one scale per output channel |
+| W8A8 PTPC (routed / shared) | `float8_e4m3fn [[E / P,] N, K]` | `float32 [[E / P,] N, 1]`, per output channel |
+| W8A8 Blockwise (routed / shared) | `float8_e4m3fn [[E / P,] N, K]` | `float32 [[E / P,] N / 128, K / 128]`, 128×128 blocks |
 
 The transform chooses the scale layout independently for W1 and W2. A packed N128 stripe contains 64 gate channels and their 64 matching up channels for W1, or 128 output channels for W2. When every stripe spans at most three exponent steps across K, the transform stores two-bit offsets from each stripe's minimum. Otherwise it stores full exponent bytes. W4A8 accepts UE8M0 codes from 1 through 254 with an exponent spread of at most 26 per projection.
 
@@ -140,6 +150,19 @@ sp_moe.fp8_fp4_sp_moe(y, w1, w2, buffer, routed_inputs=(hidden_states, topk_idx,
 
 # W4A4 with FP4SPSymmBuffer
 sp_moe.fp4_fp4_sp_moe(y, w1, w2, buffer, routed_inputs=(hidden_states, topk_idx, topk_weights))
+
+# W8A8 with FP8SPSymmBuffer (quantization='ptpc' or 'blockwise', optional shared_quantization)
+w8_buf = sp_moe.get_symm_buffer_for_fp8_sp_moe(
+    group, E, capacity, topk, H, I,
+    num_shared_experts=1, quantization='ptpc',  # or 'blockwise'
+)
+w8_w1, w8_w2 = sp_moe.transform_weights_for_fp8_sp_moe(l1_weights, l2_weights, quantization='ptpc')
+w8_sw1, w8_sw2 = sp_moe.transform_weights_for_fp8_sp_moe(shared_l1_weights, shared_l2_weights, quantization='ptpc')
+sp_moe.fp8_fp8_sp_moe(
+    y, w8_w1, w8_w2, w8_buf,
+    shared_l1_weights=w8_sw1, shared_l2_weights=w8_sw2,
+    routed_inputs=(hidden_states, topk_idx, topk_weights),
+)
 ```
 
 If the activations are already packed, stage all four routed input views in the table and omit `routed_inputs`. Both paths use the same staged FP8 shared expert inputs and shared weights when SE is enabled.

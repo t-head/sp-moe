@@ -40,6 +40,19 @@ The shared-expert cases exercise ranks on both sides of the routed tile threshol
 
 On EP8 the W4A4 boundary suites also use 48 experts and top-k 6 to cover the same transitions and the uniform 128-token case. On EP8 and EP16 the W4A4 shared-expert boundary suite also tests 14 routed experts per rank (112 and 224 total). With one dispatch CE, this configuration exercises the M192 and M256 shared tiles, the transition to three M128 shared tiles, and asymmetric inputs in both directions. The hidden dimensions and top-k stay fixed. The JSON field `num_experts` identifies the total routed expert count. The default boundary suite allocates separate workspaces for larger cases. An explicit `--capacity` skips cases above the limit.
 
+### W8A8
+
+```bash
+bash scripts/run_fp8.sh test --quantization ptpc --asymmetric --mask --ab
+bash scripts/run_fp8_se.sh test --quantization ptpc --asymmetric --mask --ab
+bash scripts/run_fp8.sh test --quantization blockwise --asymmetric --mask --ab
+bash scripts/run_fp8_se.sh test --quantization blockwise --asymmetric --mask --ab
+# Optional cross-mode routed + shared quantization
+bash scripts/run_fp8_se.sh test --quantization blockwise --shared-quantization ptpc --ab
+```
+
+The W8A8 runners default to the `glm5.3-flash` preset (`H=4096, I=2048, E=288, topk=8`) and test eager execution, CUDAGraph replay, alternating A/B inputs, prepacked inputs, and decode argument/overlap checks. Use `--sp-only` to verify against the independent Triton FP8 MMA reference (`FP8GroupedReference` + `FP8SharedReference`) when `deep_gemm.fp8_fp8_mega_moe` is unavailable.
+
 ### Reference checks
 
 Both references weight the BF16 W2 returns in top-k order using FP32 fused multiply-add. In eager execution and graph replay, the suite checks each routed return, the optional shared expert output and the final output bit for bit against the independent quantized reference. It checks cumulative expert receive counts after every call.
@@ -82,6 +95,17 @@ bash scripts/run_fp4.sh bench --warmup 10 --iterations 100 --repeats 30
 bash scripts/run_fp4_se.sh bench --warmup 10 --iterations 100 --repeats 30
 ```
 
+### W8A8
+
+SP MoE quantizes BF16 routed inputs to E4M3 during dispatch (per-token FP32 scales in PTPC mode, or 1×128 FP32 scales in blockwise mode) and fuses the matching PTPC or blockwise W8A8 shared expert. The default sweep covers `T = 1..1024` tokens per rank on `glm5.3-flash`.
+
+```bash
+bash scripts/run_fp8.sh bench --quantization ptpc --warmup 10 --iterations 100 --repeats 30
+bash scripts/run_fp8_se.sh bench --quantization ptpc --warmup 10 --iterations 100 --repeats 30
+bash scripts/run_fp8.sh bench --quantization blockwise --warmup 10 --iterations 100 --repeats 30
+bash scripts/run_fp8_se.sh bench --quantization blockwise --warmup 10 --iterations 100 --repeats 30
+```
+
 ### Decode-only measurements
 
 Use `--decode-only` to stage routed inputs once outside timing and reuse them for every forward. W4A4 comparisons in this mode require DeepGEMM with [Stage 1 dispatch](https://github.com/t-head/DeepGEMM-for-sail/commit/04afb1180ca45770b0502fbdceca62acefef9883). Earlier releases require cross-rank publication on each call. With those releases, use the default complete-call comparison or `--decode-only --arm sp` to measure SP MoE alone.
@@ -94,6 +118,7 @@ The W4A8 and W4A4 results cover EP8, EP16, EP32 and EP64. Each EP has nine decod
 | --- | --- | --- |
 | W4A8 | [Report](sp_moe.md) · [Chart](dsv41_flash_sp_moe.png) | [Report](sp_moe_se.md) · [Chart](dsv41_flash_sp_moe_se.png) |
 | W4A4 | [Report](fp4_sp_moe.md) · [Chart](dsv41_flash_fp4_sp_moe.png) | [Report](fp4_sp_moe_se.md) · [Chart](dsv41_flash_fp4_sp_moe_se.png) |
+| W8A8 (GLM-5.3-Flash, PTPC / Blockwise) | [Report](fp8_sp_moe.md) · [PTPC](glm53_flash_fp8_ptpc_sp_moe.png) · [Blockwise](glm53_flash_fp8_bw_sp_moe.png) | [Report](fp8_sp_moe_se.md) · [PTPC](glm53_flash_fp8_ptpc_sp_moe_se.png) · [Blockwise](glm53_flash_fp8_bw_sp_moe_se.png) |
 
 ### Timing and speedup
 

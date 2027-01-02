@@ -1,0 +1,61 @@
+"""W8A8 routed tile widths, dispatch CE count, and ring capacity."""
+
+import os
+
+from ...layout.fp8_sp_moe import align
+
+
+TILE_HEIGHTS = (16, 32, 48, 64, 96, 128, 192)
+
+
+def _compact(layout, intermediate):
+    return (layout.ranks in (8, 16, 32, 64) and layout.local_experts <= 64 and layout.topk <= 8
+            and layout.hidden % 1024 == 0 and intermediate % 256 == 0)
+
+
+def get_dispatch_ces(layout, intermediate):
+    requested = os.environ.get('SP_MOE_DISPATCH_CES')
+    if requested is not None:
+        if not 1 <= int(requested) < 18:
+            raise ValueError('SP_MOE_DISPATCH_CES must reserve at least one CE for each role')
+        return int(requested)
+    return 1 if _compact(layout, intermediate) else 2
+
+
+def _ceil_div(n, d):
+    return (n + d - 1) // d
+
+
+def get_ring_tokens(layout, intermediate, routed_blocks):
+    compact = _compact(layout, intermediate)
+    blockwise = layout.blockwise
+    wide_m32 = (not blockwise and layout.hidden % 512 == 0 and 2 * intermediate % 512 == 0)
+    widths = (
+        256 if blockwise else (
+            128 if m in (16, 192) else
+            512 if m == 32 and wide_m32 else 256
+        )
+        for m in TILE_HEIGHTS
+    )
+    rows = 0
+    for m, width, workers in zip(TILE_HEIGHTS, widths, routed_blocks, strict=True):
+        if workers <= 0:
+            raise RuntimeError('invalid routed grid size')
+        slot_m = (32 if blockwise else (48 if layout.local_experts > 32 else 64)) if (m == 16 and compact) else (
+            (128 if blockwise else 256) if (m == 192 and compact) else
+            (160 if (m == 128 and compact and not blockwise) else
+            (128 if (m == 192 and blockwise) else m))
+        )
+        n1, n2 = 2 * intermediate // width, layout.hidden // width
+        tiles = _ceil_div(layout.max_routes, slot_m) + layout.local_experts
+        waves = _ceil_div(tiles * n1, workers)
+        warmup = min(waves, max(_ceil_div(_ceil_div(workers, n2) * n1, workers),
+                                _ceil_div(n1 + (tiles - 1) * max(n1 - n2, 0), workers) + 1))
+        live = _ceil_div(min(warmup * workers, tiles * n1), n1)
+        live += _ceil_div(tiles * max(n2 - n1, 0), n2) + _ceil_div(workers, min(n1, n2))
+        balanced = _ceil_div(layout.capacity * layout.topk, slot_m) + layout.local_experts
+        rows = max(rows, slot_m * min(tiles, max(live, balanced)))
+    rows = align(rows, 3840)
+    if not 0 < rows < 1 << 31:
+        raise OverflowError('invalid SP MoE ring capacity')
+    return rows

@@ -20,3 +20,16 @@ bash scripts/run_fp4_se.sh readiness --num-tokens 128 --steps 200
 bash scripts/run_fp4.sh readiness --num-tokens 256 --steps 200
 bash scripts/run_fp4_se.sh readiness --num-tokens 256 --steps 200
 bash scripts/run_fp4_se.sh readiness --num-tokens 256 --mode eager --steps 200
+
+# W8A8 PTPC & Blockwise routed and fused SE full accuracy suites (glm5.3-flash)
+bash scripts/run_fp8.sh test --quantization ptpc --asymmetric --mask --ab --replays 5
+bash scripts/run_fp8_se.sh test --quantization ptpc --asymmetric --mask --ab --replays 5
+bash scripts/run_fp8.sh test --quantization blockwise --asymmetric --mask --ab --replays 5
+bash scripts/run_fp8_se.sh test --quantization blockwise --asymmetric --mask --ab --replays 5
+# Cross-mode, ring-wraparound skew, high-T > 1024, no-clamp, and no-fast-math coverage
+bash scripts/run_fp8_se.sh test --quantization blockwise --shared-quantization ptpc --tokens 1 32 128 512 1024 --asymmetric --mask --ab --replays 3
+bash scripts/run_fp8_se.sh test --quantization ptpc --shared-quantization blockwise --tokens 1 32 128 512 1024 --asymmetric --mask --ab --replays 3
+bash scripts/run_fp8_se.sh test --quantization ptpc --tokens 256 512 1536 --capacity 1536 --skew --replays 3
+bash scripts/run_fp8_se.sh test --quantization blockwise --tokens 256 512 1536 --capacity 1536 --skew --replays 3
+bash scripts/run_fp8_se.sh test --quantization ptpc --tokens 16 128 --no-clamp --no-fast-math --replays 2
+bash scripts/run_fp8_se.sh test --quantization blockwise --tokens 16 128 --no-clamp --no-fast-math --replays 2
