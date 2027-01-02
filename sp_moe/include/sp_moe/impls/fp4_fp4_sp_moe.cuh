@@ -2925,7 +2925,7 @@ inline hggcError_t launch(const Launch& p, hggcStream_t stream, hggcStream_t sid
                             return launch_roles<96, ExpertOrder::LongFirst, TallShared>(p, stream, side, start, done);
                     }
                     if constexpr (UsePairedShared<96>) {
-                        if (p.shared_x && p.tokens > TallShared::M) {
+                        if (p.shared_x) {
                             if (p.tokens <= PairedShared::M)
                                 return launch_roles<96, ExpertOrder::LongFirst, PairedShared>(p, stream, side, start, done);
                             return launch_roles<96, ExpertOrder::LongFirst, CachedPairedShared>(p, stream, side, start, done);
