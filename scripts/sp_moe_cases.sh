@@ -131,7 +131,7 @@ run_sp_moe() {
     if (( $# )); then shift; fi
 
     if [[ $stage == --list-test-models ]]; then
-        printf '%s\n' dsv4.1-flash
+        printf '%s\n' dsv4.1-flash dsv4-flash
         return
     fi
 
@@ -149,8 +149,8 @@ run_sp_moe() {
             --model=*) model=${options[i]#*=} ;;
             *) continue ;;
         esac
-        if [[ $model != dsv4.1-flash ]]; then
-            echo 'SP MoE tests require --model dsv4.1-flash' >&2
+        if [[ $model != dsv4.1-flash && $model != dsv4-flash ]]; then
+            echo 'SP MoE tests require --model dsv4.1-flash or --model dsv4-flash' >&2
             return 2
         fi
     done

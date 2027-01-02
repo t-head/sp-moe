@@ -135,21 +135,12 @@ class SPSymmBuffer:
                 ((capacity, 1), torch.float32), ((capacity, hidden), torch.bfloat16),
             ))
             self._silu_table = torch.empty(65536, dtype=torch.float32, device=device)
-            # One CU ID per SiLU initialization block, collected only at setup.
-            if local_experts > 32 and compact_decode(layout, intermediate_hidden):
-                dispatch_units = torch.empty(256, dtype=torch.int32, device=device)
-            status = self._module.init_silu(self._silu_table.data_ptr(),
-                                            dispatch_units.data_ptr() if dispatch_units is not None else None,
-                                            stream.cuda_stream)
+            status = self._module.init_silu(self._silu_table.data_ptr(), None, stream.cuda_stream)
             if status:
                 raise RuntimeError(f'SiLU initialization failed with HGGC status {status}')
         self._make_streams(stream, shared_fp8_fp8_ptpc)
-        if dispatch_units is None:
-            stream.synchronize()
-            active = 0
-        else:
-            active = len(set(dispatch_units.tolist()))
-        self._plan.bind(self, active)
+        stream.synchronize()
+        self._plan.bind(self, 0)
         dist.barrier(group)
 
     def _probe_icn_peers(self):
@@ -237,7 +228,7 @@ class SPSymmBuffer:
                   flush=True)
             if not (dispatch and compute and finalize) or (self._plan.shared_launched and not shared):
                 error = 'missing CU placement for a launched SP MoE role'
-            elif (dispatch | helper) & (compute | finalize | shared):
+            elif (dispatch | helper) & (compute | shared):
                 error = 'SP MoE dispatch and compute partitions overlap'
         self._plan = self._module = None
         self.buffer = self._handle = self.group = self._peers = None

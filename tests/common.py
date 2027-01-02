@@ -27,6 +27,7 @@ FLASH41_READINESS_TOKENS = (
 )
 MODEL_PRESETS = {
     'dsv4.1-flash': (5120, 2304, 384, 6),
+    'dsv4-flash': (4096, 2048, 256, 6),
 }
 
 

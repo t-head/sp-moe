@@ -6,6 +6,12 @@ bash scripts/run.sh test
 bash scripts/run_se.sh test
 # Repeat the rank-0 ring wrap after asymmetric inputs on the same workspace.
 bash scripts/run_se.sh test --case-category asymmetric --replays 10
+# W4A8 dsv4-flash full accuracy + T > 256 decode coverage
+bash scripts/run.sh test --model dsv4-flash
+bash scripts/run_se.sh test --model dsv4-flash
+bash scripts/run.sh test --model dsv4-flash --tokens 512 1024 --asymmetric --mask
+bash scripts/run_se.sh test --model dsv4-flash --tokens 512 1024 --asymmetric --mask
+bash scripts/run_se.sh test --tokens 512 1024 --asymmetric --mask
 
 # W4A4 routed & routed+SE full accuracy suites
 bash scripts/run_fp4.sh test
@@ -14,6 +20,8 @@ bash scripts/run_fp4_se.sh test
 # Full fixed-address A/B readiness checks (graph & eager)
 bash scripts/run.sh readiness --num-tokens 256 --steps 200
 bash scripts/run_se.sh readiness --num-tokens 256 --steps 200
+bash scripts/run.sh readiness --model dsv4-flash --num-tokens 256 --steps 200
+bash scripts/run_se.sh readiness --model dsv4-flash --num-tokens 256 --steps 200
 # EP8 also exercises M192 slot reuse with 48 experts and 128/129/144-row tails.
 bash scripts/run_fp4.sh readiness --num-tokens 128 --steps 200
 bash scripts/run_fp4_se.sh readiness --num-tokens 128 --steps 200
