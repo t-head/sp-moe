@@ -44,12 +44,29 @@ def tile_boundaries(geometry, ranks):
     # Vary the live expert rows independently of the outgoing token count.
     # Cover short projections and both sides of the two-slot split on M64 and M80.
     if ranks == 16:
-        points = uniform((tokens(48) - 1, tokens(55) + 1))
-        yield False, points, {'expert_rows': ((16, 17, 48, 49, 64, 65), (80, 81, 96, 97, 128, 129))}
-        # Three and four M80 slots can hold a mix of M80 and M64 projections.
-        yield False, uniform((tokens(64),)), {
-            'expert_rows': ((160, 161, 192, 193, 208, 209), (224, 225, 240, 241, 255, 256))
+        t_lo = min(max(tokens(48) - 1, 129), tokens(55))
+        t_hi = tokens(55) + 1
+        rows_limit = min(t_lo, t_hi)
+        yield False, uniform((t_lo, t_hi)), {
+            'expert_rows': tuple(
+                tuple(min(r, rows_limit) for r in group)
+                for group in ((16, 17, 48, 49, 64, 65), (80, 81, 96, 97, 128, 129))
+            )
         }
+        # Three and four M80 slots can hold a mix of M80 and M64 projections.
+        t64 = tokens(64)
+        if t64 >= 256:
+            yield False, uniform((t64,)), {
+                'expert_rows': ((160, 161, 192, 193, 208, 209), (224, 225, 240, 241, 255, 256))
+            }
+        else:
+            m80_rows = ((128, 129, 144, 145, 160, 161), (162, 163, 166, 167, max(1, t64 - 1), t64))
+            yield False, uniform((t64,)), {
+                'expert_rows': tuple(tuple(min(r, t64) for r in group) for group in m80_rows)
+            }
+            yield False, uniform((256,)), {
+                'expert_rows': ((160, 161, 192, 193, 208, 209), (224, 225, 240, 241, 255, 256))
+            }
 
     # Check compact and full weights independently on each wide grid.
     formats = uniform(tokens(rows) + 1 for rows in (55, 64, 96, 128, 256))
@@ -83,8 +100,8 @@ def check_scale_bounds():
 
 
 def scale_layout_matches(pair, span):
-    # Compact weights include the origins in a flat payload per expert.
-    return pair[0].ndim == (2 if span <= 3 else 3)
+    # Compact v2 weights are 2D (with versioned trailer); full v2 weights are 4D [E, N/128, K/64, 4352].
+    return pair[0].ndim == (2 if span <= 3 else 4)
 
 
 def _encode(values, scale):

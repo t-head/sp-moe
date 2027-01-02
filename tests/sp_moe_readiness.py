@@ -111,6 +111,17 @@ def check_alternating(args, group, shared):
         graph = None
         stage(workspace, *variants[0], routed_inputs=routed_inputs)
         compact, full = _weight_formats(routed)
+        for legacy_up in (
+            (compact[0][0][:, :-128].contiguous(), compact[0][1]),
+            (full[0][0].flatten(-2).contiguous(), full[0][1]),
+        ):
+            try:
+                launch(up=legacy_up, down=compact[1])
+            except ValueError as exc:
+                if 'Legacy W4A8' not in str(exc):
+                    raise
+            else:
+                raise AssertionError('W4A8 decode accepted legacy v1 packed weight shape')
         ref = cases.ReferenceMoE(deep_gemm, *routed[0], *routed[1], rank, ranks)
         expected = ref(*cases.quantize(variants[0][0]), *variants[0][2:4], [tokens] * ranks, clamp=args.clamp)
         shared_output = references[0].shared

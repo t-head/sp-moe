@@ -18,7 +18,9 @@ Both precisions cover compact and full weight packets for W1 and W2, including m
 bash scripts/run.sh test --case-category default
 bash scripts/run.sh test
 bash scripts/run_se.sh test
+bash scripts/run_se.sh test --model dsv4-flash --tokens 1 16 64 128 256 512 1024 --asymmetric --mask
 bash scripts/run_se.sh readiness --num-tokens 256 --steps 200
+bash scripts/run_se.sh readiness --model dsv4-flash --num-tokens 256 --steps 200
 ```
 
 The [W4A8 reference](../tests/sp_moe_cases.py) uses E4M3 × E5M2 with FP32 accumulation for W1. It rounds the SwiGLU result to BF16 before per-token FP8 quantization. The boundary cases exercise all four combinations of W1 and W2 weight formats at the first token counts that select M80, M96 and M192. M80 starts at 441 tokens per rank on EP8 and 221 on EP16. On EP16, the `expert_rows` cases fix the receive counts for the first six experts on each rank, even with `--mask` or repeated input replays. The JSON field `expert_rows` lists the target counts for even and odd ranks. Larger boundary cases use a separate workspace.
@@ -71,6 +73,7 @@ SP MoE quantizes the BF16 routed input to E4M3 during dispatch, with one FP32 sc
 ```bash
 bash scripts/run.sh bench --warmup 10 --iterations 100 --repeats 30
 bash scripts/run_se.sh bench --warmup 10 --iterations 100 --repeats 30
+bash scripts/run_se.sh bench --model dsv4-flash --num-tokens 1 2 4 8 16 32 64 128 256 512 1024 --warmup 10 --iterations 100 --repeats 30
 ```
 
 ### W4A4
@@ -92,8 +95,9 @@ The W4A8 and W4A4 results cover EP8, EP16, EP32 and EP64. Each EP has nine decod
 
 | Routed precision | Routed only | With shared expert |
 | --- | --- | --- |
-| W4A8 | [Report](sp_moe.md) · [Chart](dsv41_flash_sp_moe.png) | [Report](sp_moe_se.md) · [Chart](dsv41_flash_sp_moe_se.png) |
-| W4A4 | [Report](fp4_sp_moe.md) · [Chart](dsv41_flash_fp4_sp_moe.png) | [Report](fp4_sp_moe_se.md) · [Chart](dsv41_flash_fp4_sp_moe_se.png) |
+| W4A8 (DSV4.1-Flash) | [Report](sp_moe.md) · [Chart](dsv41_flash_sp_moe.png) | [Report](sp_moe_se.md) · [Chart](dsv41_flash_sp_moe_se.png) |
+| W4A8 (DSV4-Flash) | [Report](dsv4_flash_sp_moe.md) · [Chart](dsv4_flash_sp_moe.png) | [Report](dsv4_flash_sp_moe_se.md) · [Chart](dsv4_flash_sp_moe_se.png) |
+| W4A4 (DSV4.1-Flash) | [Report](fp4_sp_moe.md) · [Chart](dsv41_flash_fp4_sp_moe.png) | [Report](fp4_sp_moe_se.md) · [Chart](dsv41_flash_fp4_sp_moe_se.png) |
 
 ### Timing and speedup
 

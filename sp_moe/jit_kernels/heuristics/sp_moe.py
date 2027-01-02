@@ -19,10 +19,10 @@ def get_dispatch_ces(layout, intermediate):
         if not 1 <= int(requested) < 18:
             raise ValueError('SP_MOE_DISPATCH_CES must reserve at least one CE for each role')
         return int(requested)
-    # FP8 pulls carry a byte per channel and pack BF16 input on the same
-    # partition. Reserve a third CE for the widest and sparsest expert sets.
-    if compact_decode(layout, intermediate) and not 8 < layout.local_experts <= 32:
-        return 3
+    # pack_input_kernel runs on compute_mask, so a single dispatch CE (3-CU hole CE)
+    # suffices for compact decode and leaves 36 compute CUs for routed + shared work.
+    if compact_decode(layout, intermediate):
+        return 1
     return 2
 
 
@@ -35,7 +35,7 @@ def get_ring_tokens(layout, intermediate, routed_blocks):
     # Allow for padding a balanced batch, up to one extra tile per
     # expert or one batch. A wrapped queue cannot use the SE refill grid.
     batch = layout.capacity * layout.topk
-    rows = batch + min(batch, layout.local_experts * (max(TILE_HEIGHTS) - 1))
+    rows = batch + min(batch, layout.local_experts * max(TILE_HEIGHTS))
     for m, width, workers in zip(TILE_HEIGHTS, widths, routed_blocks, strict=True):
         # The fixed ABI reserves the M80 slot even for non-compact routing.
         if m == 80 and not compact_decode(layout, intermediate):

@@ -202,10 +202,15 @@ class SPPlan final {
         inverse = float(host_number(scale, "W4A8 inverse scale"));
         if (!(inverse > 0.f) || !std::isfinite(inverse))
             throw py::value_error("Expected a finite positive W4A8 inverse scale");
+        if ((payload.dim() == 2 && payload.size(1) == legacy_compact_expert_bytes(n, k)) ||
+            (payload.dim() == 3 && payload.sizes().equals({e, n / 128, int64_t(k / 64) * (4096 + 256)})))
+            throw py::value_error(
+                "Legacy W4A8 packed weight format (v1) is incompatible with v2; "
+                "repack from original weights using transform_weights_for_sp_moe()");
         compact = payload.dim() == 2;
         if (compact)
             return data<uint4>(payload, at::kByte, {e, compact_expert_bytes(n, k)});
-        return data<uint4>(payload, at::kByte, {e, n / 128, int64_t(k / 64) * (4096 + 256)});
+        return data<uint4>(payload, at::kByte, {e, n / 128, k / 64, 4096 + 256});
     }
 
 public:

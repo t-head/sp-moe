@@ -25,27 +25,27 @@ enum class ExpertOrder { Natural, ShortFirst, LongFirst };
 constexpr bool CompactDecode = (MaxRanks == 8 || MaxRanks == 16 || MaxRanks == 32 || MaxRanks == 64) &&
     Experts % MaxRanks == 0 && CompactExperts <= 64 && TopK <= 8 &&
     H % 1024 == 0 && I % 256 == 0;
+// Up to 64 local experts can be ranked in TSM by one or two warps.
+constexpr bool CanOrderExperts = CompactDecode && CompactExperts <= 64;
 
 template <int Rows>
-constexpr int dispatch_threads = !CompactDecode ? 512 : 32 * (
-    Rows == 16 ? 8 : Rows == 32 ? 24 : Rows == 192 ? 16 : 32);
+constexpr int dispatch_threads = (CompactDecode && Rows == 16) ? 256 : 512;
 
 // Compact routes keep the physical slot pitch. Place full tiles first,
 // then pack the suffix into shorter projections without adding any slots.
+// For M192, keep greedy [192, ..., rem] so slight overflows above 192*k run
+// full 564-TFLOPS M192 tiles plus a compact 32/64/128-row tail.
 template <int Rows>
-constexpr int short_rows = Rows == 64 ? 48 : (Rows == 80 || Rows == 96) ? 64 : Rows;
+constexpr int short_rows = Rows == 64 ? 48 : (Rows == 80 || Rows == 96) ? 64 :
+                           Rows == 128 ? 96 : Rows == 160 ? 128 : Rows;
 
 template <int Rows>
 __device__ __forceinline__ int short_start(int count) {
     constexpr int Short = short_rows<Rows>;
-    if constexpr (Rows == 80) {
-        const int tiles = (count + Rows - 1) / Rows;
-        // Each full projection contributes one extra M16 panel.
-        const int extra = max(0, count - tiles * Short);
-        return ((extra + TileM - 1) / TileM) * Rows;
-    } else if constexpr (Short < Rows) {
-        if (count > Rows && count <= 2 * Short)
-            return 0;
+    if constexpr (Short < Rows) {
+        const int nt = (count + Rows - 1) / Rows;
+        const int n_short = min(nt, (nt * Rows - count) / (Rows - Short));
+        return (nt - n_short) * Rows;
     }
     return count;
 }
@@ -65,8 +65,8 @@ constexpr int tile_n = Rows == 16 ? 128 : 256;
 // A 512-thread CTA moves 16 rows per pass. M48 uses two stripes so
 // tiles with at most 32 rows never have to retire an empty third stripe.
 template <int Rows>
-constexpr int PullGroups = (Rows == 32 || Rows == 48) ? 2 : Rows == 80 ? 5 : Rows == 96 ? 6 :
-                           (Rows == 64 || Rows == 128) ? 4 : 0;
+constexpr int PullGroups = (Rows == 32 || Rows == 48) ? 2 : Rows == 80 ? 5 :
+                           (Rows == 96 || Rows == 192) ? 6 : (Rows == 64 || Rows == 128) ? 4 : 0;
 
 // W1 and W2 use independent counters. The lead counts W1 claims before
 // a worker may switch to W2, whose input still waits for row quantization.
@@ -133,26 +133,27 @@ inline int routed_rows(const Launch& p) {
     if constexpr (CompactDecode) {
         if (p.ranks == CompactRanks) {
             const int rows = (t * TopK + CompactExperts - 1) / CompactExperts;
-            // Select the M16 grid for light local work. Received tiles can span multiple panels.
-            if (rows <= (CompactExperts > 32 ? 16 : 8)) return 16;
+            // Select M16 (N128) when experts are few (CompactExperts < 8) or routes
+            // fit in inline RoutePacket (t*TopK <= 16); once experts >= 8 and routes > 16,
+            // M32 (N256, ShortRows=16, 144 CTAs, 12-CTA dispatch) halves waves & activation loads.
+            if (rows <= 8 && (CompactExperts < 8 || t * TopK <= 16)) return 16;
             if (rows <= 16) return 32;
             if (rows <= 32) return 48;
             // Check if all W1 columns for one tile per local expert fit
             // in one wave on the M80 grid.
-            // In that case split the rows to keep more CTAs busy.
+            // Keep M48 only with headroom below 48 so random skew does not split experts.
             constexpr int gates = CompactExperts * (2 * I / tile_n<80>);
             const bool short_queue = gates <= p.options.grids.tiles[GridIndex<80>].routed;
             if (rows <= 64) {
-                if (short_queue) return 48;
+                if (short_queue && rows <= 40) return 48;
                 return rows < 56 ? 64 : 80;
             }
-            if (rows <= 96) return 96;
-            // Leave one M16 panel of headroom on a pair of M128
-            // tiles. Near that limit pack M64 and M80 projections
-            // together to absorb skew without another weight load.
-            if (rows <= 128) return short_queue ? 48 : 80;
-            if (rows <= 2 * 128 - TileM) return 128;
-            return rows <= 2 * 128 ? 80 : 192;
+            if (rows <= 80) return 96;
+            // Give M128 skew headroom for rows=96, and require enough M192 tiles
+            // across local experts to saturate the 72-CTA M192 grid without
+            // serializing W1 row quantization.
+            if (rows <= 112 || CompactExperts * ((rows + 191) / 192) < 12) return 128;
+            return 192;
         }
     }
     // For other geometries, estimate work from routed rows per local expert.
