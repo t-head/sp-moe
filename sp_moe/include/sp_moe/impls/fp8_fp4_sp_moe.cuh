@@ -982,7 +982,9 @@ struct FP8FP4Project {
         uint8_t a[M * Chunk];
         uint4 packets[Pairs * 2 * Slices * MXWeightWords<CompactStage>];
     };
-    static constexpr int ScratchBytes = sizeof(Stage) * Stages;
+    static constexpr int PipelineBytes = sizeof(Stage) * Stages;
+    static constexpr int StagedReturnBytes = M * N * int(sizeof(bf16));
+    static constexpr int ScratchBytes = PipelineBytes > StagedReturnBytes ? PipelineBytes : StagedReturnBytes;
 
     template <bool Compact, bool LatePrefetch, class Prefetch>
     __device__ __forceinline__ static Result run(const uint8_t* a, const uint4* b, int rows, Stage* stages,

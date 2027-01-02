@@ -6,10 +6,22 @@
 
 namespace sp_moe {
 
-// Each N128 x K64 packet contains 4096 FP4 bytes and 64 delta bytes.
-constexpr int64_t compact_expert_bytes(int n, int k) {
+// Packed W4A8 v2 (sign-interleaved nibbles + rebased [0, 26] E8M0 scales).
+// Compact appends a 128-byte version trailer after the stripe-origin footer so
+// legacy v1 packed tensors fail shape validation cleanly instead of corrupting output.
+constexpr uint32_t W4A8PackedMagic = 0x57344138u;  // "W4A8"
+constexpr uint32_t W4A8PackedVersion = 2u;
+constexpr int64_t W4A8CompactTrailerBytes = 128;
+
+constexpr int64_t legacy_compact_expert_bytes(int n, int k) {
     const int64_t stripes = n / 128;
     return stripes * (k / 64) * (4096 + 64) + (stripes * 4 + 127) / 128 * 128;
+}
+
+// Each N128 x K64 packet contains 4096 FP4 bytes and 64 delta bytes, followed
+// by the 128B-aligned stripe-origin footer and a 128B format-version trailer.
+constexpr int64_t compact_expert_bytes(int n, int k) {
+    return legacy_compact_expert_bytes(n, k) + W4A8CompactTrailerBytes;
 }
 
 struct FP8BlockBudget {
@@ -89,6 +101,7 @@ static_assert(std::is_standard_layout_v<FP8Launch> && std::is_trivially_copyable
 constexpr uint64_t FP8Launch::abi() {
     LayoutHash layout;
     layout.add(8);
+    layout.add(W4A8PackedVersion);
     layout.add_type<FP8Launch>();
     SP_MOE_FIELD(FP8Launch, peers);
     SP_MOE_FIELD(FP8Launch, grouped_x);

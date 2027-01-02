@@ -414,10 +414,14 @@ def _ab_input(tokens, rank, ranks, geometry, seed, variant, shared):
     generator = torch.Generator(device='cuda').manual_seed(seed + variant * 1000003 + rank * 7919)
     x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device='cuda', generator=generator)
     x = x * .5 + (.25 if variant else -.25)
-    # Stress remote returns by routing all six slots to rank 0.
+    local = experts // ranks
+    # Stress remote returns by routing all slots to rank 0 when it holds at least
+    # top-k experts, or across the smallest contiguous prefix of ranks covering top-k.
+    pool = local if local >= topk else ((topk + local - 1) // local) * local
+    step = 17 if math.gcd(17, pool) == 1 else 1
     row = torch.arange(tokens, device='cuda')[:, None]
     slot = torch.arange(topk, device='cuda')[None, :]
-    ids = (row * 17 + slot * 17 + rank * 3 + variant * 5) % (experts // ranks)
+    ids = (row * 17 + slot * step + rank * 3 + variant * 5) % pool
     scores = torch.rand((tokens, topk), device='cuda', generator=generator)
     scores += .1 + .05 * variant
     scores /= scores.sum(-1, keepdim=True)
@@ -1137,8 +1141,8 @@ def main(*, cases, shared_fp8_fp8_ptpc=False, check_alternating=None):
         if world < 1 or 'LOCAL_RANK' not in os.environ or args.num_processes not in (None, world):
             parser.error('readiness requires a matching torchrun world size')
         _, _, experts, topk = MODEL_PRESETS[args.model]
-        if alternating and (experts % world or experts // world < topk):
-            parser.error('A/B routing needs evenly distributed experts and at least top-k experts per rank')
+        if alternating and (experts % world or experts < topk):
+            parser.error('A/B routing needs evenly distributed experts and at least top-k total experts')
     group = init_dist()
     try:
         if group.size() != world or group.rank() != int(os.environ['RANK']):

@@ -10,6 +10,9 @@ import torch
 LOCAL_RANKS, MAX_RANKS = 8, 64
 MAX_RETURN_SLOTS = 1 << 26
 HEADER_BYTES = 256
+W4A8_PACKED_MAGIC = 0x57344138
+W4A8_PACKED_VERSION = 2
+W4A8_COMPACT_TRAILER_BYTES = 128
 
 
 def align(value: int, multiple: int) -> int:
@@ -193,15 +196,19 @@ def _pack_routed(pair, n, k, *, first):
         groups = n // 128
         payload = groups * k_tiles * (4096 + 64)
         footer = (groups * 4 + 127) // 128 * 128
-        result = packed.new_empty((experts, payload + footer))
+        result = packed.new_empty((experts, payload + footer + W4A8_COMPACT_TRAILER_BYTES))
         packets = result[:, :payload].view(experts, groups, k_tiles, 4096 + 64)
         packets[..., :4096].copy_(packed)
         packets[..., 4096:].copy_(codes)
-        tail = result[:, payload:].view(torch.int32)
+        tail = result[:, payload:payload + footer].view(torch.int32)
         tail[:, :groups].copy_(origins.int())
         tail[:, groups:].zero_()
+        trailer = result[:, payload + footer:].view(torch.int32)
+        trailer.zero_()
+        trailer[:, 0] = W4A8_PACKED_MAGIC
+        trailer[:, 1] = W4A8_PACKED_VERSION
         return result, inverse_scale
-    return torch.cat((packed, sc), dim=-1).flatten(-2), inverse_scale
+    return torch.cat((packed, sc), dim=-1), inverse_scale
 
 
 def transform_weights_for_sp_moe(l1_weights, l2_weights, activation='swiglu'):
