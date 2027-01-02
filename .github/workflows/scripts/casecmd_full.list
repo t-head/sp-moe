@@ -10,6 +10,9 @@ bash scripts/run_se.sh test --case-category asymmetric --replays 10
 # W4A4 routed & routed+SE full accuracy suites
 bash scripts/run_fp4.sh test
 bash scripts/run_fp4_se.sh test
+# W4A4 T > 256 decode + ring wraparound coverage
+bash scripts/run_fp4.sh test --tokens 512 1024 1280 --asymmetric --mask
+bash scripts/run_fp4_se.sh test --tokens 512 1024 1280 --asymmetric --mask
 
 # Full fixed-address A/B readiness checks (graph & eager)
 bash scripts/run.sh readiness --num-tokens 256 --steps 200

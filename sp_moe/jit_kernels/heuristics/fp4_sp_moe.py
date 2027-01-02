@@ -20,7 +20,7 @@ def use_deep_pipeline(layout, intermediate, shared):
 
 def use_split_m96(layout, intermediate, shared):
     # Only these routed-only workspaces need a different M96 kernel.
-    return not shared and 8 < layout.local_experts <= 32 and _compact(layout, intermediate)
+    return not shared and layout.local_experts > 8 and _compact(layout, intermediate)
 
 
 def get_dispatch_ces(layout, intermediate):
@@ -37,16 +37,20 @@ def _ceil_div(n, d):
 
 
 def get_ring_tokens(layout, intermediate, routed_blocks, deep_pipeline):
-    narrow_mid = _compact(layout, intermediate) and 8 < layout.local_experts <= 32
+    compact = _compact(layout, intermediate)
+    narrow_m32 = compact and layout.local_experts > 8
     wide = not deep_pipeline and layout.hidden % 512 == 0 and 2 * intermediate % 512 == 0
-    widths = (128 if m in (16, 192) or (m == 32 and narrow_mid) else 512 if m == 32 and wide else 256 for m in TILE_HEIGHTS)
+    widths = (128 if m == 16 or (m == 192 and not compact) or (m == 32 and narrow_m32)
+              else 512 if m == 32 and wide else 256 for m in TILE_HEIGHTS)
     rows = 0
     for m, width, workers in zip(TILE_HEIGHTS, widths, routed_blocks, strict=True):
         if workers <= 0:
             raise RuntimeError('invalid routed grid size')
-        # Size the M16 grid for its largest receive slot.
+        # Size each grid for its actual receive slot height.
         if m == 16:
             m = 64
+        elif compact and m == 192:
+            m = 160
         n1, n2 = 2 * intermediate // width, layout.hidden // width
         tiles = _ceil_div(layout.max_routes, m) + layout.local_experts
         waves = _ceil_div(tiles * n1, workers)
@@ -54,7 +58,8 @@ def get_ring_tokens(layout, intermediate, routed_blocks, deep_pipeline):
                                _ceil_div(n1 + (tiles - 1) * max(n1 - n2, 0), workers) + 1))
         live = _ceil_div(min(warmup * workers, tiles * n1), n1)
         live += _ceil_div(tiles * max(n2 - n1, 0), n2) + _ceil_div(workers, min(n1, n2))
-        rows = max(rows, m * min(tiles, live))
+        balanced = _ceil_div(layout.capacity * layout.topk, m) + layout.local_experts
+        rows = max(rows, m * min(tiles, max(live, balanced)))
     rows = align(rows, 1920)
     if not 0 < rows < 1 << 31:
         raise OverflowError('invalid SP MoE ring capacity')
