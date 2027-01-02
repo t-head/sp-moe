@@ -17,6 +17,12 @@ _BACKENDS = {
         'get_symm_buffer_for_fp4_sp_moe',
         'transform_weights_for_fp4_sp_moe',
     ),
+    '.fp8_sp': (
+        'FP8SPSymmBuffer',
+        'fp8_fp8_sp_moe',
+        'get_symm_buffer_for_fp8_sp_moe',
+        'transform_weights_for_fp8_sp_moe',
+    ),
 }
 _EXPORTS = {name: backend for backend, names in _BACKENDS.items() for name in names}
 __all__ = list(_EXPORTS)

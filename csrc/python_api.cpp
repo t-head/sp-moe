@@ -1,5 +1,6 @@
 #include "apis/fp4_fp4_sp_moe.hpp"
 #include "apis/fp8_fp4_sp_moe.hpp"
+#include "apis/fp8_fp8_sp_moe.hpp"
 
 namespace {
 
@@ -20,4 +21,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     register_plan<sp_moe::SPPlan>(m, "SPPlan");
     register_plan<sp_moe::FP4SPPlan>(m, "FP4SPPlan")
         .def_property_readonly("dispatch_units", &sp_moe::FP4SPPlan::dispatch_units);
+    register_plan<sp_moe::FP8SPPlan>(m, "FP8SPPlan")
+        .def_property_readonly("dispatch_units", &sp_moe::FP8SPPlan::dispatch_units);
 }
