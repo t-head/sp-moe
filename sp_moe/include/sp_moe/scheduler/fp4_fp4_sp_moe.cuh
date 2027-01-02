@@ -27,11 +27,13 @@ constexpr bool CompactDecode = (MaxRanks == 8 || MaxRanks == 16 || MaxRanks == 3
     Experts % MaxRanks == 0 && CompactExperts <= 64 && TopK <= 8 &&
     H % 1024 == 0 && I % 256 == 0;
 constexpr bool FewExperts = CompactDecode && CompactExperts <= 8;
-// One warp builds both the expert and row prefixes.
-constexpr bool CanOrderExperts = CompactDecode && CompactExperts <= 32;
+// Up to two warps build expert/row prefixes and stable orderings.
+constexpr bool CanOrderExperts = CompactDecode && CompactExperts <= 64;
 constexpr bool DeepPipeline = SP_MOE_DEEP_PIPELINE;
-// Use a narrow 2-warp M32 N128 tile for mid-sized compact local expert counts (9..32).
+// Use a narrow 2-warp M32 N128 tile for mid-sized compact local expert counts (9..32),
+// and also for large expert counts (>32, e.g. EP8 E=384) with 2-stage occ=12.
 constexpr bool NarrowMidN128 = CompactDecode && CompactExperts > 8 && CompactExperts <= 32;
+constexpr bool NarrowM32N128 = CompactDecode && CompactExperts > 8;
 // The header reserves at least eight peers. Only use CompactExperts for
 // this schedule when it matches the actual number of experts per rank.
 constexpr bool TallRoutedGate = SP_MOE_RANKS == CompactRanks && FewExperts &&
@@ -72,12 +74,12 @@ __host__ __device__ __forceinline__ bool compact_routes_enabled(const Launch& p)
 // A low local token count does not bound the number of remote rows.
 // Keep narrow N128 tasks and share each weight load across a taller slot.
 template <int Height>
-constexpr int slot_rows = Height == 16 && CompactDecode ? (CompactExperts > 32 ? 48 : 64) :
+constexpr int slot_rows = Height == 16 && CompactDecode ? 64 :
                           Height == 192 && CanOrderExperts ? 160 : Height;
 
 template <int Rows>
 constexpr int tile_n = Rows == 16 || (Rows == 192 && !CanOrderExperts) ||
-                       (NarrowMidN128 && Rows == 32) ? 128 :
+                       (NarrowM32N128 && Rows == 32) ? 128 :
                        Rows == 32 && !DeepPipeline && H % 512 == 0 && (2 * I) % 512 == 0 ? 512 : 256;
 
 // Size each slot for the narrowest W1 task.
@@ -163,9 +165,11 @@ inline int routed_rows(const Launch& p) {
         if (p.ranks == CompactRanks) {
             const int rows = (t * TopK + CompactExperts - 1) / CompactExperts;
             if (rows <= 4 || (!FewExperts && !NarrowMidN128 && p.shared_x && rows <= 8 && t <= 32)) return 16;
-            // M32 uses N128 on NarrowMidN128, N256 with the deep pipeline, and N512 otherwise.
+            // M32 uses N128 on NarrowM32N128, N256 with the deep pipeline, and N512 otherwise.
+            // On >32 local experts with SE, batches >64 tokens switch to M48 so a single
+            // M128xN128 SharedPlan<48> tile runs with 100% inline routed refill.
             if (rows <= (NarrowMidN128 && CompactExperts <= 12 ? 6 : 16) &&
-                (DeepPipeline || NarrowMidN128 || (!FewExperts && (!p.shared_x || t > 32)))) return 32;
+                (DeepPipeline || NarrowMidN128 || (!FewExperts && (!p.shared_x || (t > 32 && t <= 64))))) return 32;
             if (!FewExperts && rows <= 32) return 48;
             if (rows <= 48) return 64;
             if constexpr (TallRoutedGate) {
@@ -184,10 +188,10 @@ inline int routed_rows(const Launch& p) {
             // slots can cover the same work with a shorter tail.
             if constexpr (FewExperts)
                 return rows > 2 * 128 - TileM && rows <= 3 * 96 - TileM ? 96 : 128;
-            // Once the average fills M128, skew often adds a second weight
-            // load. Leave two M16 panels of headroom in the taller gate.
+            // Once the average fills M128, TallWide160 (M160 x N256, 4-stage)
+            // reduces tile spills under skew and sustains high occupancy across T=128..1024+.
             constexpr int tall = slot_rows<192>;
-            if (CanOrderExperts && rows >= 128 && rows <= tall - 2 * TileM)
+            if (CanOrderExperts && rows >= 128)
                 return 192;
             // With SE, fewer routed slots are available. Use the taller slot when it saves a tile.
             if (!p.shared_x || (rows + 127) / 128 == (rows + tall - 1) / tall) return 128;

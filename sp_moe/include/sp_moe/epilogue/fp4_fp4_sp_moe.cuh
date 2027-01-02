@@ -506,9 +506,13 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
             high = reinterpret_cast<uint64_t>(p.peers[lane + 32]);
     }
     static_assert(Rows <= WarpsPerBlock * 32);
-    const int fetch_row = warp + lane * WarpsPerBlock;
-    const uint32_t desc = fetch_row < live_rows
-        ? isa::load_bypass(p.return_rows + base + fetch_row) : 0u;
+    const int scalar_warp = isa::first_lane(warp);
+    const int rpw = isa::first_lane((live_rows + WarpsPerBlock - 1) / WarpsPerBlock);
+    const int warp_start = scalar_warp * rpw;
+    const int warp_rows = max(0, min(rpw, live_rows - warp_start));
+    const bool valid_lane = lane < warp_rows;
+    const uint32_t desc = valid_lane
+        ? isa::load_bypass(p.return_rows + base + warp_start + lane) : 0u;
     isa::sync_tsm();
     auto peer_at = [&](int i) {
         const uint32_t lo_l = __shfl_sync(0xffffffffu, uint32_t(low), i & 31);
@@ -524,9 +528,6 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
     };
     const int rank = isa::first_lane(p.rank);
     const int scalar_column = isa::first_lane(column);
-    auto descriptor_for = [&](int row) {
-        return __shfl_sync(0xffffffffu, desc, row / WarpsPerBlock);
-    };
     if constexpr (Vectors > 32) {
         // A wide stripe spans multiple contiguous warp transfers to the same peer.
         // Issue remote peer stores before local stores with branchless masks.
@@ -534,15 +535,14 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
         const uint64_t row_dst = reinterpret_cast<uint64_t>(
             reinterpret_cast<uint4*>(peer_at(owner) + p.return_offset) +
             int64_t(desc & ReturnSlotMask) * (H / 8) + scalar_column * Vectors);
-        const uint32_t valid_mask = isa::first_lane(__ballot_sync(0xffffffffu, fetch_row < live_rows));
-        const uint32_t local_mask = isa::first_lane(__ballot_sync(0xffffffffu, fetch_row < live_rows && owner == rank));
+        const uint32_t valid_mask = isa::first_lane(__ballot_sync(0xffffffffu, valid_lane));
+        const uint32_t local_mask = isa::first_lane(__ballot_sync(0xffffffffu, valid_lane && owner == rank));
         const uint32_t remote_mask = valid_mask & ~local_mask;
-        const int scalar_warp = isa::first_lane(warp);
         auto flush_wide = [&](uint32_t mask, auto is_local) {
             while (mask) {
                 const int idx = isa::first_lane(__ffs(mask) - 1);
                 mask &= mask - 1u;
-                const int row = scalar_warp + idx * WarpsPerBlock;
+                const int row = warp_start + idx;
                 const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(row_dst), idx);
                 const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(row_dst >> 32), idx);
                 auto* dst = reinterpret_cast<uint4*>(uint64_t(lo) | (uint64_t(hi) << 32)) + lane;
@@ -570,13 +570,12 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
         const uint64_t row_dst = reinterpret_cast<uint64_t>(
             reinterpret_cast<uint4*>(peer_at(owner) + p.return_offset) +
             int64_t(desc & ReturnSlotMask) * (H / 8) + scalar_column * Vectors);
-        const uint32_t valid_mask = isa::first_lane(__ballot_sync(0xffffffffu, fetch_row < live_rows));
-        const uint32_t local_mask = isa::first_lane(__ballot_sync(0xffffffffu, fetch_row < live_rows && owner == rank));
+        const uint32_t valid_mask = isa::first_lane(__ballot_sync(0xffffffffu, valid_lane));
+        const uint32_t local_mask = isa::first_lane(__ballot_sync(0xffffffffu, valid_lane && owner == rank));
         const uint32_t remote_mask = valid_mask & ~local_mask;
-        const int scalar_warp = isa::first_lane(warp);
         auto flush_mask = [&](uint32_t mask, auto is_local) {
             auto load_one = [&](int idx) {
-                const int row = scalar_warp + isa::first_lane(idx) * WarpsPerBlock;
+                const int row = warp_start + isa::first_lane(idx);
                 if constexpr (Vectors == 16)
                     return isa::load_bulk_shared_b32x2(staging + row * StrideV, lane);
                 else
@@ -619,29 +618,6 @@ __device__ __forceinline__ void routed_staged_store(const Launch& p, const typen
         flush_mask(remote_mask, std::false_type{});
         flush_mask(local_mask, std::true_type{});
         return;
-    }
-    auto scatter_row = [&](int destination_rank, int64_t slot, uint4 payload) {
-        auto* destination = reinterpret_cast<uint4*>(peer_at(destination_rank) + p.return_offset);
-        destination += slot * (H / 8) + scalar_column * Vectors + lane;
-        comm::store_peer(destination, payload, destination_rank == rank);
-    };
-    int row = isa::first_lane(warp);
-    for (; row + (Batch - 1) * WarpsPerBlock < live_rows; row += Batch * WarpsPerBlock) {
-        uint32_t descriptors[Batch];
-        uint4 payloads[Batch];
-        #pragma unroll
-        for (int i = 0; i < Batch; ++i) {
-            descriptors[i] = descriptor_for(row + i * WarpsPerBlock);
-            payloads[i] = isa::load_bulk_shared_b32x4(staging + (row + i * WarpsPerBlock) * StrideV, lane);
-        }
-        #pragma unroll
-        for (int i = 0; i < Batch; ++i)
-            scatter_row(descriptors[i] >> ReturnPeerShift, int64_t(descriptors[i] & ReturnSlotMask), payloads[i]);
-    }
-    for (; row < live_rows; row += WarpsPerBlock) {
-        const uint32_t descriptor = descriptor_for(row);
-        scatter_row(descriptor >> ReturnPeerShift, int64_t(descriptor & ReturnSlotMask),
-                    isa::load_bulk_shared_b32x4(staging + row * StrideV, lane));
     }
 }
 
@@ -910,6 +886,20 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
     if constexpr (FullToken) {
         static_assert(ChunksPerRow % WarpsPerBlock == 0);
         constexpr int Passes = ChunksPerRow / WarpsPerBlock;
+        __shared__ uint32_t s_valid, s_ready;
+        auto issue_masked = [&](int idx, uint32_t mask, uint4 (&dst)[TopK]) {
+            const int token = idx / ChunksPerRow;
+            const int chunk = idx % ChunksPerRow;
+            const int64_t first_route = int64_t(token) * TopK;
+            const int64_t chunk_vec_base = int64_t(chunk) * 32;
+            #pragma unroll
+            for (int slot = 0; slot < TopK; ++slot) {
+                if (mask & (1u << slot)) {
+                    const uint4* src = returns_base + (first_route + slot) * (H / 8) + chunk_vec_base;
+                    dst[slot] = isa::load_bulk(src + lane);
+                }
+            }
+        };
         for (int token = int(blockIdx.x); token < p.tokens; token += int(gridDim.x)) {
             const int base_idx = token * ChunksPerRow + warp;
             float route_weights[TopK];
@@ -930,32 +920,141 @@ __device__ __forceinline__ void combine_bulk_role(const Launch& p, uint32_t epoc
                 s[0] = isa::load_bulk(local + warp * 32 + lane);
             } else {
                 s[0] = {0u, 0u, 0u, 0u};
+                s[1] = {0u, 0u, 0u, 0u};
             }
-            const uint32_t cur_valid = get_valid(base_idx);
-            issue_loads(base_idx, cur_valid, buf[0], s[0], true);
-            if (Passes > 1 && cur_valid == DenseMask) {
-                issue_loads(base_idx + WarpsPerBlock, cur_valid, buf[1], s[1], PrefetchShared);
-                #pragma unroll
-                for (int pass = 0; pass < Passes; ++pass) {
-                    const int cur = pass & 1;
-                    if (pass + 1 < Passes) {
-                        const bool next_has_s = has_shared && !(PrefetchShared && pass == 0);
-                        next_has_s ? isa::wait_loads(TopK + 1) : isa::wait_loads(TopK);
-                    } else {
-                        isa::wait_loads(0);
+            if constexpr (Passes >= 2) {
+                constexpr int LocalExperts = Experts >= MaxRanks ? Experts / MaxRanks : 1;
+                int owner = 0;
+                bool seen = true;
+                if (warp == 0) {
+                    const int64_t first_route = int64_t(token) * TopK;
+                    const uint64_t exp = lane < TopK ? uint64_t(isa::load_bypass(ids + first_route + lane)) : uint64_t(Experts);
+                    const bool active = exp < uint64_t(Experts);
+                    const uint32_t valid = __ballot_sync(0xffffffffu, active);
+                    owner = p.ranks == MaxRanks ? int(exp) / LocalExperts : int(exp) / (Experts / p.ranks);
+                    seen = !active || isa::load_bypass(header(p, p.rank).outputs_ready + owner) == epoch;
+                    const uint32_t ready0 = __ballot_sync(0xffffffffu, active && seen);
+                    if (!lane) {
+                        s_valid = valid;
+                        s_ready = ready0;
                     }
-                    reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
-                    if (pass + 2 < Passes)
-                        issue_loads(base_idx + (pass + 2) * WarpsPerBlock, cur_valid, buf[cur], s[cur], false);
+                }
+                __syncthreads();
+                const uint32_t cur_valid = s_valid;
+                const uint32_t cur_ready = s_ready;
+                const uint32_t pending = cur_valid & ~cur_ready;
+                if (pending) {
+                    asm volatile("" ::: "memory");
+                    if (cur_ready) {
+                        issue_masked(base_idx, cur_ready, buf[0]);
+                        if (cur_valid == DenseMask)
+                            issue_masked(base_idx + WarpsPerBlock, cur_ready, buf[1]);
+                    }
+                    if constexpr (!PrefetchShared) {
+                        if (has_shared && cur_valid == DenseMask) {
+                            const auto* local = reinterpret_cast<const uint4*>(p.shared_out) + int64_t(token) * (H / 8);
+                            s[1] = isa::load_bulk(local + (warp + WarpsPerBlock) * 32 + lane);
+                        }
+                    }
+                    if (warp == 0) {
+                        while (__ballot_sync(0xffffffffu, seen) != 0xffffffffu) {
+                            if (!seen)
+                                seen = isa::load_bypass(header(p, p.rank).outputs_ready + owner) == epoch;
+                            if (__ballot_sync(0xffffffffu, seen) != 0xffffffffu)
+                                isa::pause();
+                        }
+                        asm volatile("" ::: "memory");
+                    }
+                    __syncthreads();
+                    issue_masked(base_idx, pending, buf[0]);
+                    if (cur_valid != DenseMask) {
+                        #pragma unroll
+                        for (int slot = 0; slot < TopK; ++slot)
+                            if (!(cur_valid & (1u << slot)))
+                                buf[0][slot] = {0u, 0u, 0u, 0u};
+                    }
+                    if (cur_valid == DenseMask) {
+                        issue_masked(base_idx + WarpsPerBlock, pending, buf[1]);
+                        #pragma unroll
+                        for (int pass = 0; pass < Passes; ++pass) {
+                            const int cur = pass & 1;
+                            if (pass == 0) {
+                                isa::wait_loads(1);
+                            } else if (pass + 1 < Passes) {
+                                has_shared ? isa::wait_loads(TopK + 1) : isa::wait_loads(TopK);
+                            } else {
+                                isa::wait_loads(0);
+                            }
+                            reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
+                            if (pass + 2 < Passes)
+                                issue_loads(base_idx + (pass + 2) * WarpsPerBlock, cur_valid, buf[cur], s[cur], false);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int pass = 0; pass < Passes; ++pass) {
+                            const int cur = pass & 1, nxt = cur ^ 1;
+                            isa::wait_loads(0);
+                            if (pass + 1 < Passes)
+                                issue_loads(base_idx + (pass + 1) * WarpsPerBlock, cur_valid, buf[nxt], s[nxt], PrefetchShared && pass == 0);
+                            reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
+                        }
+                    }
+                    continue;
+                }
+                asm volatile("" ::: "memory");
+                issue_loads(base_idx, cur_valid, buf[0], s[0], true);
+                if (cur_valid == DenseMask) {
+                    issue_loads(base_idx + WarpsPerBlock, cur_valid, buf[1], s[1], PrefetchShared);
+                    #pragma unroll
+                    for (int pass = 0; pass < Passes; ++pass) {
+                        const int cur = pass & 1;
+                        if (pass + 1 < Passes) {
+                            const bool next_has_s = has_shared && !(PrefetchShared && pass == 0);
+                            next_has_s ? isa::wait_loads(TopK + 1) : isa::wait_loads(TopK);
+                        } else {
+                            isa::wait_loads(0);
+                        }
+                        reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
+                        if (pass + 2 < Passes)
+                            issue_loads(base_idx + (pass + 2) * WarpsPerBlock, cur_valid, buf[cur], s[cur], false);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int pass = 0; pass < Passes; ++pass) {
+                        const int cur = pass & 1, nxt = cur ^ 1;
+                        isa::wait_loads(0);
+                        if (pass + 1 < Passes)
+                            issue_loads(base_idx + (pass + 1) * WarpsPerBlock, cur_valid, buf[nxt], s[nxt], PrefetchShared && pass == 0);
+                        reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
+                    }
                 }
             } else {
-                #pragma unroll
-                for (int pass = 0; pass < Passes; ++pass) {
-                    const int cur = pass & 1, nxt = cur ^ 1;
-                    isa::wait_loads(0);
-                    if (pass + 1 < Passes)
-                        issue_loads(base_idx + (pass + 1) * WarpsPerBlock, cur_valid, buf[nxt], s[nxt], PrefetchShared && pass == 0);
-                    reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
+                const uint32_t cur_valid = get_valid(base_idx);
+                issue_loads(base_idx, cur_valid, buf[0], s[0], true);
+                if (Passes > 1 && cur_valid == DenseMask) {
+                    issue_loads(base_idx + WarpsPerBlock, cur_valid, buf[1], s[1], PrefetchShared);
+                    #pragma unroll
+                    for (int pass = 0; pass < Passes; ++pass) {
+                        const int cur = pass & 1;
+                        if (pass + 1 < Passes) {
+                            const bool next_has_s = has_shared && !(PrefetchShared && pass == 0);
+                            next_has_s ? isa::wait_loads(TopK + 1) : isa::wait_loads(TopK);
+                        } else {
+                            isa::wait_loads(0);
+                        }
+                        reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
+                        if (pass + 2 < Passes)
+                            issue_loads(base_idx + (pass + 2) * WarpsPerBlock, cur_valid, buf[cur], s[cur], false);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int pass = 0; pass < Passes; ++pass) {
+                        const int cur = pass & 1, nxt = cur ^ 1;
+                        isa::wait_loads(0);
+                        if (pass + 1 < Passes)
+                            issue_loads(base_idx + (pass + 1) * WarpsPerBlock, cur_valid, buf[nxt], s[nxt], PrefetchShared && pass == 0);
+                        reduce_and_store(base_idx + pass * WarpsPerBlock, route_weights, cur_valid, buf[cur], s[cur]);
+                    }
                 }
             }
         }

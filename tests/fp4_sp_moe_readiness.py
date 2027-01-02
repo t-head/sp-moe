@@ -21,7 +21,7 @@ def _routing_cases(variants, rank, ranks, geometry, tokens, workspace):
     height = None
     if (experts, topk) == (384, 6):
         height = {
-            (8, 128): 32, (8, 256): 48, (16, 128): 48, (16, 256): 96,
+            (8, 128): 48 if workspace.num_shared_experts else 32, (8, 256): 48, (16, 128): 48, (16, 256): 96,
             (32, 128): 96, (32, 256): 160, (64, 64): 96,
             (64, 256): 160 if workspace.dispatch_ces == 1 else 96,
         }.get((ranks, tokens))
@@ -145,9 +145,9 @@ def _stripes_ready(workspace, tokens, tiles, routes, height):
     # On wrap each warp claims individual rows and one exit ticket. Otherwise
     # a CTA claims stripe groups until it receives an exit ticket.
     pulls = routes + blocks * 16 if reuse else tiles * groups + blocks
-    narrow_mid = _compact(workspace.layout, workspace.intermediate_hidden) and 8 < workspace.layout.local_experts <= 32
+    narrow_m32 = _compact(workspace.layout, workspace.intermediate_hidden) and workspace.layout.local_experts > 8
     deep = use_deep_pipeline(workspace.layout, workspace.intermediate_hidden, bool(workspace.num_shared_experts))
-    width = (128 if (height == 192 or (narrow_mid and height == 32)) else
+    width = (128 if (height == 192 or (narrow_m32 and height == 32)) else
              512 if (height == 32 and not deep and workspace.hidden % 512 == 0 and (2 * workspace.intermediate_hidden) % 512 == 0) else 256)
     w1 = 2 * workspace.intermediate_hidden // width
     w2 = workspace.hidden // width
